@@ -15,6 +15,7 @@ public final class SegmentsManager {
         self.applicationDirectoryURL = applicationDirectoryURL
         self.containerURL = containerURL
         self.context = context
+        self.mixedLanguageGenerator = containerURL == nil ? .bundled : .shared
     }
 
     /// テストなどの設定注入のための型。外部には設定を露出させない。
@@ -67,6 +68,7 @@ public final class SegmentsManager {
     private var rawCandidates: ConversionResult?
     private var candidateLeftSideContext: String?
     private var candidateRightSideContext: String?
+    private let mixedLanguageGenerator: MixedLanguageCandidateGenerator
     private var mixedLanguageCandidates: [MixedLanguageCandidate] = []
     private var mixedLanguagePredictions: [MixedLanguageCandidate] = []
     private var mixedLanguageTypoCorrections: [TypoCorrection] = []
@@ -704,11 +706,12 @@ public final class SegmentsManager {
         }
         let input = self.composingText
         let revision = self.mixedLanguageRevision
+        let generator = self.mixedLanguageGenerator
         self.mixedLanguageTask = Task { @MainActor [weak self] in
             do {
                 try await Task.sleep(for: .milliseconds(150))
                 let learnedWords = MixedLanguageLearning.shared.words
-                let results = try await MixedLanguageCandidateGenerator.shared.predictions(for: input, learnedWords: learnedWords)
+                let results = try await generator.predictions(for: input, learnedWords: learnedWords)
                 guard let self, !Task.isCancelled, self.mixedLanguageRevision == revision else {
                     return
                 }
@@ -735,9 +738,10 @@ public final class SegmentsManager {
         let isWholeInput = self.composingText.isAtEndIndex
         let revision = self.mixedLanguageRevision
         let learnedWords = MixedLanguageLearning.shared.words
+        let generator = self.mixedLanguageGenerator
         self.mixedLanguageTask = Task { @MainActor [weak self] in
             do {
-                var results = try await MixedLanguageCandidateGenerator.shared.candidates(for: input, learnedWords: learnedWords)
+                var results = try await generator.candidates(for: input, learnedWords: learnedWords)
                 guard let self, !Task.isCancelled, self.mixedLanguageRevision == revision else {
                     return
                 }

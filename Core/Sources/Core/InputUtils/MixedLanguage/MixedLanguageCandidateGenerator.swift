@@ -11,11 +11,24 @@ struct MixedLanguageCandidate: Sendable {
 
 /// 入力処理と別の実行コンテキストで、専用の変換器と辞書を保持する。
 actor MixedLanguageCandidateGenerator {
-    static let shared = MixedLanguageCandidateGenerator()
+    static let bundled = MixedLanguageCandidateGenerator(additionalWordsURL: nil)
+    #if os(macOS)
+    static let shared = MixedLanguageCandidateGenerator(additionalWordsURL: MixedLanguageDictionary.editableAdditionalWordsURL)
+    #else
+    static let shared = bundled
+    #endif
 
-    private var lexicon: MixedLanguageLexicon?
+    private let additionalWordsURL: URL?
+    private var lexicon: (dictionary: MixedLanguageLexicon, additionalWords: String?)?
+    #if os(macOS)
+    private var dictionaryWatcher: MixedLanguageDictionaryFileWatcher?
+    #endif
     private lazy var converter = KanaKanjiConverter.withDefaultDictionary()
     private lazy var textReplacer = TextReplacer.withDefaultEmojiDictionary()
+
+    init(additionalWordsURL: URL?) {
+        self.additionalWordsURL = additionalWordsURL
+    }
 
     private struct Reading {
         let input: ComposingText
@@ -30,15 +43,17 @@ actor MixedLanguageCandidateGenerator {
     }
 
     func candidates(for input: ComposingText, learnedWords: Set<String>) throws -> [MixedLanguageCandidate] {
-        try self.generate(for: input, learnedWords: learnedWords, completingWords: false)
+        try Task.checkCancellation()
+        return try self.generate(for: input, lexicon: self.loadLexicon(), learnedWords: learnedWords, completingWords: false)
     }
 
     func predictions(for input: ComposingText, learnedWords: Set<String>) throws -> [MixedLanguageCandidate] {
         try Task.checkCancellation()
-        if let acronym = self.explicitAcronymPrediction(for: input, lexicon: try self.loadLexicon(), learnedWords: learnedWords) {
+        let lexicon = try self.loadLexicon()
+        if let acronym = self.explicitAcronymPrediction(for: input, lexicon: lexicon, learnedWords: learnedWords) {
             return [acronym]
         }
-        let interpretations = try self.generate(for: input, learnedWords: learnedWords, completingWords: true).filter(\.preferred)
+        let interpretations = try self.generate(for: input, lexicon: lexicon, learnedWords: learnedWords, completingWords: true).filter(\.preferred)
         var predictions: [MixedLanguageCandidate] = []
         var seen: Set<String> = []
         for mixed in interpretations.prefix(4) {
@@ -70,9 +85,13 @@ actor MixedLanguageCandidateGenerator {
         return predictions
     }
 
-    private func generate(for input: ComposingText, learnedWords: Set<String>, completingWords: Bool) throws -> [MixedLanguageCandidate] {
+    private func generate(
+        for input: ComposingText,
+        lexicon: MixedLanguageLexicon,
+        learnedWords: Set<String>,
+        completingWords: Bool
+    ) throws -> [MixedLanguageCandidate] {
         try Task.checkCancellation()
-        let lexicon = try self.loadLexicon()
         // 文字を表示しない区切りは、英単語の探索に含めない。
         let keys = input.input.enumerated().compactMap { index, element in
             Self.rawCharacter(of: element.piece).map { (index: index, character: $0) }
@@ -140,10 +159,39 @@ actor MixedLanguageCandidateGenerator {
 
     private func loadLexicon() throws -> MixedLanguageLexicon {
         if let lexicon = self.lexicon {
-            return lexicon
+            return lexicon.dictionary
         }
-        let lexicon = try MixedLanguageLexicon()
-        self.lexicon = lexicon
+        if let url = self.additionalWordsURL {
+            _ = try? MixedLanguageDictionary.prepareAdditionalWordsFile(at: url)
+        }
+        return try self.reloadLexicon()
+    }
+
+    private func reloadLexicon() throws -> MixedLanguageLexicon {
+        #if os(macOS)
+        if let url = self.additionalWordsURL, self.dictionaryWatcher?.targetURL != url.resolvingSymlinksInPath() {
+            self.dictionaryWatcher = MixedLanguageDictionaryFileWatcher(fileURL: url) { [weak self] in
+                Task { _ = try? await self?.reloadLexicon() }
+            }
+        }
+        #endif
+        let additionalWords: String?
+        do {
+            additionalWords = try self.additionalWordsURL.map { try String(contentsOf: $0, encoding: .utf8) }
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
+            additionalWords = nil
+        } catch {
+            // 保存中などで読み取れないときは、直前の辞書で候補を出す。
+            if let lexicon = self.lexicon {
+                return lexicon.dictionary
+            }
+            additionalWords = nil
+        }
+        if let lexicon = self.lexicon, lexicon.additionalWords == additionalWords {
+            return lexicon.dictionary
+        }
+        let lexicon = try MixedLanguageLexicon(additionalWords: additionalWords)
+        self.lexicon = (lexicon, additionalWords)
         return lexicon
     }
 

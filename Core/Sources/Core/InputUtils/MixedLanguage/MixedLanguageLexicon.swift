@@ -1,9 +1,38 @@
 import Foundation
 
-/// 日英混在候補に同梱する辞書のライセンス。
+/// 日英混在候補で使う英単語辞書。
 public enum MixedLanguageDictionary {
+    static let additionalWordsFileName = "additional-words.txt"
+    static let bundledDirectoryURL = Bundle.module.resourceURL!.appendingPathComponent("MixedLanguage", isDirectory: true)
+    static let bundledAdditionalWordsURL = Self.bundledDirectoryURL.appendingPathComponent(Self.additionalWordsFileName)
+
     public static var licenseURL: URL? {
         Bundle.module.url(forResource: "CSpell-LICENSE", withExtension: "txt", subdirectory: "MixedLanguage")
+    }
+
+    #if os(macOS)
+    static var editableAdditionalWordsURL: URL {
+        AppGroup.applicationSupportDirectoryURL()
+            .appendingPathComponent("MixedLanguage", isDirectory: true)
+            .appendingPathComponent(Self.additionalWordsFileName)
+    }
+
+    public static func prepareAdditionalWordsForEditing() throws -> URL {
+        try Self.prepareAdditionalWordsFile(at: Self.editableAdditionalWordsURL)
+    }
+    #endif
+
+    static func prepareAdditionalWordsFile(at url: URL) throws -> URL {
+        let fileManager = FileManager.default
+        if !fileManager.fileExists(atPath: url.path) {
+            try fileManager.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            do {
+                try fileManager.copyItem(at: Self.bundledAdditionalWordsURL, to: url)
+            } catch let error as CocoaError where error.code == .fileWriteFileExists {
+                // 候補生成と編集メニューの両方から初期化するため、先に用意された辞書を使う。
+            }
+        }
+        return url
     }
 
     @MainActor
@@ -19,18 +48,21 @@ struct MixedLanguageLexicon {
     private var sortedWords: [String] = []
     private var sortedTechnicalWords: [String] = []
 
-    init() throws {
+    init(additionalWords: String?) throws {
         // OSの辞書は再配布せず、システムにあるものを参照する。
         if let systemWords = try? String(contentsOfFile: "/usr/share/dict/words", encoding: .utf8) {
             self.add(systemWords, technical: false)
         }
-        let directory = Bundle.module.resourceURL!.appendingPathComponent("MixedLanguage", isDirectory: true)
+        let directory = MixedLanguageDictionary.bundledDirectoryURL
         for url in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil).sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-            guard url.pathExtension == "txt", url.lastPathComponent != "CSpell-LICENSE.txt" else {
+            guard url.pathExtension == "txt", url.lastPathComponent != "CSpell-LICENSE.txt",
+                  url.lastPathComponent != MixedLanguageDictionary.additionalWordsFileName else {
                 continue
             }
             self.add(try String(contentsOf: url, encoding: .utf8), technical: true)
         }
+        let customWords = try additionalWords ?? String(contentsOf: MixedLanguageDictionary.bundledAdditionalWordsURL, encoding: .utf8)
+        self.add(customWords, technical: true)
         self.sortedWords = self.words.sorted()
         self.sortedTechnicalWords = self.technicalWords.sorted()
     }

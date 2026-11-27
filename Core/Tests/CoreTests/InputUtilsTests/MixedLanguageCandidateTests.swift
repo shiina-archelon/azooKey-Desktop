@@ -389,7 +389,7 @@ struct MixedLanguageCandidateTests {
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let learning = MixedLanguageLearning(defaults: defaults)
-        let generator = MixedLanguageCandidateGenerator()
+        let generator = MixedLanguageCandidateGenerator(additionalWordsURL: nil)
         var input = ComposingText()
         input.insertAtCursorPosition("Figmawotukau", inputStyle: .mapped(id: .defaultRomanToKana))
         let before = try await generator.candidates(for: input, learnedWords: [])
@@ -427,3 +427,82 @@ struct MixedLanguageCandidateTests {
         #expect(Array(self.candidates(manager).prefix(original.count)) == original)
     }
 }
+
+@Test func englishDictionaryEditorKeepsTheSavedWordList() throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let url = directory.appendingPathComponent("additional-words.txt")
+
+    #expect(try MixedLanguageDictionary.prepareAdditionalWordsFile(at: url) == url)
+    let initialWords = try String(contentsOf: url, encoding: .utf8)
+    #expect(initialWords.split(whereSeparator: \.isNewline).contains("Codex"))
+
+    let savedWords = "UPAZOKADEMO\n"
+    try savedWords.write(to: url, atomically: true, encoding: .utf8)
+    #expect(try MixedLanguageDictionary.prepareAdditionalWordsFile(at: url) == url)
+    #expect(try String(contentsOf: url, encoding: .utf8) == savedWords)
+}
+
+#if os(macOS)
+@Test(.serialized, arguments: [false, true])
+func editingTheEnglishDictionaryUpdatesPredictionsAndConversions(usingSymlink: Bool) async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    let url = directory.appendingPathComponent("additional-words.txt")
+    let savedURL = usingSymlink ? directory.appendingPathComponent("repository/words.txt") : url
+    if usingSymlink {
+        try FileManager.default.createDirectory(at: savedURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try "".write(to: savedURL, atomically: true, encoding: .utf8)
+        try FileManager.default.createSymbolicLink(at: url, withDestinationURL: savedURL)
+    }
+    let generator = MixedLanguageCandidateGenerator(additionalWordsURL: url)
+    let tableURL = directory.appendingPathComponent("table.tsv")
+    try "Q\tこ\nZ\tれ\nw\tを\n"
+        .write(to: tableURL, atomically: true, encoding: .utf8)
+    let styleName = "editable-english-dictionary-\(UUID().uuidString)"
+    InputStyleManager.registerInputStyle(table: try InputStyleManager.loadTable(from: tableURL), for: styleName)
+    var input = ComposingText()
+    input.insertAtCursorPosition("QZQw", inputStyle: .mapped(id: .tableName(styleName)))
+
+    func hasPrediction() async throws -> Bool {
+        try await generator.predictions(for: input, learnedWords: []).contains { $0.preservesAcronym && $0.candidate.text.hasPrefix("QZQを") }
+    }
+
+    func waitForPrediction(_ expected: Bool) async throws -> Bool {
+        let deadline = ContinuousClock.now + .seconds(12)
+        repeat {
+            try await Task.sleep(for: .milliseconds(200))
+            if try await hasPrediction() == expected {
+                return true
+            }
+        } while ContinuousClock.now < deadline
+        return false
+    }
+
+    #expect(try await !hasPrediction())
+    if !usingSymlink {
+        let seededWords = try String(contentsOf: url, encoding: .utf8)
+        #expect(seededWords.split(whereSeparator: \.isNewline).contains("Codex"))
+    }
+    try "QZQ\n".write(to: savedURL, atomically: true, encoding: .utf8)
+    try #require(await waitForPrediction(true))
+    #expect(try await generator.candidates(for: input, learnedWords: []).contains { $0.preservesAcronym && $0.candidate.text.hasPrefix("QZQを") })
+
+    try "".write(to: savedURL, atomically: false, encoding: .utf8)
+    #expect(try await waitForPrediction(false))
+    #expect(try await !generator.candidates(for: input, learnedWords: []).contains { $0.preservesAcronym && $0.candidate.text.hasPrefix("QZQを") })
+
+    if usingSymlink {
+        let replacementURL = directory.appendingPathComponent("replacement/words.txt")
+        try FileManager.default.createDirectory(at: replacementURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try "QZQ\n".write(to: replacementURL, atomically: true, encoding: .utf8)
+        try FileManager.default.removeItem(at: url)
+        try FileManager.default.createSymbolicLink(at: url, withDestinationURL: replacementURL)
+        try #require(await waitForPrediction(true))
+
+        try "".write(to: replacementURL, atomically: true, encoding: .utf8)
+        #expect(try await waitForPrediction(false))
+    }
+}
+#endif

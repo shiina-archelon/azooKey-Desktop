@@ -15,6 +15,9 @@ extension azooKeyMacInputController {
         self.appMenu.addItem(self.transformSelectedTextMenuItem)
         self.appMenu.addItem(NSMenuItem.separator())
         self.appMenu.addItem(NSMenuItem(title: "設定…", action: #selector(self.openConfigWindow(_:)), keyEquivalent: ""))
+        let dictionaryItem = NSMenuItem(title: "英単語辞書を編集…", action: #selector(self.editMixedLanguageDictionary(_:)), keyEquivalent: "")
+        dictionaryItem.target = self
+        self.appMenu.addItem(dictionaryItem)
         self.appMenu.addItem(NSMenuItem(title: "View on GitHub…", action: #selector(self.openGitHubRepository(_:)), keyEquivalent: ""))
         self.updateTransformSelectedTextMenuItemTitle()
     }
@@ -102,6 +105,23 @@ extension azooKeyMacInputController {
 
     @objc func openConfigWindow(_ sender: Any) {
         (NSApplication.shared.delegate as? AppDelegate)!.openConfigWindow()
+    }
+
+    @MainActor @objc func editMixedLanguageDictionary(_ sender: Any) {
+        let detail: String
+        do {
+            let url = try MixedLanguageDictionary.prepareAdditionalWordsForEditing().resolvingSymlinksInPath()
+            if NSWorkspace.shared.open(url) {
+                return
+            }
+            detail = url.path
+        } catch {
+            detail = error.localizedDescription
+        }
+        let alert = NSAlert()
+        alert.messageText = "英単語辞書を開けませんでした"
+        alert.informativeText = detail
+        alert.runModal()
     }
 
     // MARK: - Application Support Directory
