@@ -233,8 +233,8 @@ actor TypoCorrectionPredictionGenerator {
                 $0.score == $1.score ? $0.reading < $1.reading : $0.score > $1.score
             }
             var corrections: [TypoCorrection] = []
-            // 分離した濁点・半濁点の訂正では、表記候補の1枠を別の読みに割り当てる。
-            let extraReading = presentation == .prediction && includeSpellingAlternatives && !detachedVoicingRepairs.isEmpty ? 1 : 0
+            // 分離した濁点・半濁点の訂正では、候補に出す読みを増やす。
+            let extraReading = includeSpellingAlternatives && !detachedVoicingRepairs.isEmpty ? 1 : 0
             let readingLimit = 3 + extraReading
             let spellingLimit = presentation == .conversion ? 2 : 4 - extraReading
             var spellingAlternatives = [[TypoCorrection]](repeating: [], count: spellingLimit)
