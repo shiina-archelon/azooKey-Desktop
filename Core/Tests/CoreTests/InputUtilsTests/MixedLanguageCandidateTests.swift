@@ -70,13 +70,13 @@ struct MixedLanguageCandidateTests {
         }
         let result = self.candidates(manager)
         #expect(result.first == original.first)
-        let index = try #require(result.firstIndex { $0.text == "新しいmac超欲しい" })
+        let index = try #require(result.firstIndex { $0.text == "新しいMac超欲しい" })
         #expect(index == 1)
         if original.count > 1 {
             #expect(result.firstIndex(of: original[1]) == 2)
         }
         manager.requestSelectingRow(index)
-        #expect(manager.commitMarkedText(inputState: .selecting) == "新しいmac超欲しい")
+        #expect(manager.commitMarkedText(inputState: .selecting) == "新しいMac超欲しい")
         #expect(manager.isEmpty)
     }
 
@@ -96,7 +96,7 @@ struct MixedLanguageCandidateTests {
             manager.requestSelectingRow(1)
             selected = manager.selectedCandidate
         }
-        #expect(self.candidates(manager).contains { $0.text == "新しいmac超欲しい" })
+        #expect(self.candidates(manager).contains { $0.text == "新しいMac超欲しい" })
         #expect(manager.selectedCandidate == selected)
     }
 
@@ -113,7 +113,33 @@ struct MixedLanguageCandidateTests {
         let manager = try self.manager()
         manager.insertAtCursorPosition("qwertmacyuxort", inputStyle: .mapped(id: .tableName(name)))
         await self.update(manager, delegate: MixedLanguageDelegate())
-        #expect(self.candidates(manager).contains { $0.text == "新しいmac超欲しい" })
+        #expect(self.candidates(manager).contains { $0.text == "新しいMac超欲しい" })
+    }
+
+    @MainActor
+    @Test(arguments: [("ipad", "iPad"), ("Ipad", "IPad"), ("iPAd", "iPAd"), ("IPAD", "IPAD")])
+    func conversionRespectsTypedUppercaseAndTheDictionarySpelling(typed: String, expected: String) async throws {
+        let previous = Config.MixedLanguageCandidates().value
+        let previousLearning = Config.Learning().value
+        defer {
+            Config.MixedLanguageCandidates().value = previous
+            Config.Learning().value = previousLearning
+        }
+        Config.MixedLanguageCandidates().value = true
+        Config.Learning().value = .nothing
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".tsv")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try "i\tに\nI\tに\np\tせ\nP\tせ\na\tち\nA\tち\nd\tし\nD\tし\n".write(to: url, atomically: true, encoding: .utf8)
+        let name = "mixed-language-spelling-\(UUID().uuidString)"
+        InputStyleManager.registerInputStyle(table: try InputStyleManager.loadTable(from: url), for: name)
+        let manager = try self.manager()
+        manager.insertAtCursorPosition(typed, inputStyle: .mapped(id: .tableName(name)))
+        await self.update(manager, delegate: MixedLanguageDelegate())
+        let candidates = self.candidates(manager)
+        let index = try #require(candidates.firstIndex { $0.text.lowercased() == typed.lowercased() })
+        #expect(candidates[index].text == expected)
+        manager.requestSelectingRow(index)
+        #expect(manager.commitMarkedText(inputState: .selecting) == expected)
     }
 
     @MainActor
@@ -166,8 +192,8 @@ struct MixedLanguageCandidateTests {
         manager.insertAtCursorPosition("googlewdobq", inputStyle: .mapped(id: .tableName(name)))
         await self.update(manager, delegate: MixedLanguageDelegate())
         let result = self.candidates(manager).map(\.text)
-        #expect(result.firstIndex(of: "googleで調べた") == 1)
-        for alternative in ["キラogleで調べた", "googleでdo下手", "goo切り位で調べた"] {
+        #expect(result.firstIndex(of: "Googleで調べた") == 1)
+        for alternative in ["キラogleで調べた", "Googleでdo下手", "goo切り位で調べた"] {
             #expect(result.contains(alternative))
             #expect(!result.prefix(9).contains(alternative))
         }
@@ -187,13 +213,13 @@ struct MixedLanguageCandidateTests {
         let delegate = MixedLanguageDelegate()
         manager.insertAtCursorPosition("macnihonngo", inputStyle: .mapped(id: .defaultRomanToKana))
         await self.changeCandidates(manager, delegate: delegate) { manager.editSegment(count: -4) }
-        var index = try #require(self.candidates(manager).firstIndex { $0.text == "mac" })
+        var index = try #require(self.candidates(manager).firstIndex { $0.text == "Mac" })
         manager.requestSelectingRow(index)
         await self.changeCandidates(manager, delegate: delegate) { manager.editSegment(count: 1) }
-        index = try #require(self.candidates(manager).firstIndex { $0.text == "macに" })
+        index = try #require(self.candidates(manager).firstIndex { $0.text == "Macに" })
         manager.requestSelectingRow(index)
         await self.changeCandidates(manager, delegate: delegate) { manager.editSegment(count: -1) }
-        index = try #require(self.candidates(manager).firstIndex { $0.text == "mac" })
+        index = try #require(self.candidates(manager).firstIndex { $0.text == "Mac" })
         manager.requestSelectingRow(index)
         let selected = try #require(manager.selectedCandidate)
         manager.prefixCandidateCommited(selected, leftSideContext: "")
@@ -221,9 +247,9 @@ struct MixedLanguageCandidateTests {
         await self.changeCandidates(manager, delegate: delegate) {
             manager.prefixCandidateCommited(selected, leftSideContext: "")
         }
-        let remainingIndex = try #require(self.candidates(manager).firstIndex { $0.text == "mac" })
+        let remainingIndex = try #require(self.candidates(manager).firstIndex { $0.text == "Mac" })
         manager.requestSelectingRow(remainingIndex)
-        #expect(manager.commitMarkedText(inputState: .selecting) == "mac")
+        #expect(manager.commitMarkedText(inputState: .selecting) == "Mac")
         #expect(manager.isEmpty)
     }
 
@@ -249,12 +275,13 @@ struct MixedLanguageCandidateTests {
         let mixed = result.filter(\.isMixedLanguage)
         #expect(!mixed.isEmpty)
         #expect(mixed.count <= 2)
-        #expect(mixed.contains { $0.displayText.lowercased() == "github" })
+        #expect(mixed.contains { $0.displayText == "GitHub" })
         #expect(result.dropFirst(original.count).allSatisfy { $0.isMixedLanguage })
     }
 
     @MainActor
-    @Test func acceptsAnEnglishCompletionAndContinuesCustomInput() async throws {
+    @Test(arguments: [("githu", "GitHub"), ("githU", "GitHUb")])
+    func acceptsAnEnglishCompletionAndContinuesCustomInput(typed: String, expected: String) async throws {
         let previous = Config.MixedLanguageCandidates().value
         let previousPrediction = Config.DebugPredictiveTyping().value
         defer {
@@ -265,22 +292,22 @@ struct MixedLanguageCandidateTests {
         Config.DebugPredictiveTyping().value = true
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".tsv")
         defer { try? FileManager.default.removeItem(at: url) }
-        try "g\tき\ni\tに\nt\tか\nh\tく\nu\tな\nq\tた\n".write(to: url, atomically: true, encoding: .utf8)
+        try "g\tき\ni\tに\nt\tか\nh\tく\nu\tな\nU\tな\nq\tた\n".write(to: url, atomically: true, encoding: .utf8)
         let name = "mixed-language-prediction-tests-\(UUID().uuidString)"
         InputStyleManager.registerInputStyle(table: try InputStyleManager.loadTable(from: url), for: name)
         let style = InputStyle.mapped(id: .tableName(name))
         let manager = try self.manager()
         await self.changeCandidates(manager, delegate: MixedLanguageDelegate()) {
-            manager.insertAtCursorPosition("githu", inputStyle: style)
+            manager.insertAtCursorPosition(typed, inputStyle: style)
         }
-        let prediction = try #require(manager.requestPredictionCandidates().first { $0.isMixedLanguage && $0.displayText.lowercased() == "github" })
+        let prediction = try #require(manager.requestPredictionCandidates().first { $0.isMixedLanguage && $0.displayText == expected })
         manager.acceptPredictionCandidate(prediction)
         #expect(!manager.isEmpty)
-        #expect(manager.convertTarget == "github")
+        #expect(manager.convertTarget == expected)
         manager.insertAtCursorPosition("q", inputStyle: style)
-        #expect(manager.convertTarget == "githubた")
+        #expect(manager.convertTarget == expected + "た")
         manager.acceptPredictionCandidate(prediction)
-        #expect(manager.convertTarget == "githubた")
+        #expect(manager.convertTarget == expected + "た")
     }
 
     @MainActor
@@ -303,9 +330,9 @@ struct MixedLanguageCandidateTests {
         await self.changeCandidates(manager, delegate: MixedLanguageDelegate()) {
             manager.insertAtCursorPosition("googlew「", inputStyle: style)
         }
-        let prediction = try #require(manager.requestPredictionCandidates().first { $0.isMixedLanguage && $0.displayText.hasPrefix("googleで") })
+        let prediction = try #require(manager.requestPredictionCandidates().first { $0.isMixedLanguage && $0.displayText.hasPrefix("Googleで") })
         manager.acceptPredictionCandidate(prediction)
-        #expect(manager.convertTarget.hasPrefix("googleで"))
+        #expect(manager.convertTarget.hasPrefix("Googleで"))
         #expect(!manager.isEmpty)
         let accepted = manager.convertTarget
         manager.insertAtCursorPosition("q", inputStyle: style)
@@ -379,7 +406,7 @@ struct MixedLanguageCandidateTests {
         manager.stopComposition()
         manager.insertAtCursorPosition("atarashiimacchouhoshii", inputStyle: .mapped(id: .defaultRomanToKana))
         await self.update(manager, delegate: MixedLanguageDelegate())
-        #expect(self.candidates(manager).contains { $0.text == "新しいmac超欲しい" })
+        #expect(self.candidates(manager).contains { $0.text == "新しいMac超欲しい" })
         #expect(!self.candidates(manager).contains { $0.text.lowercased().contains("github") })
     }
 

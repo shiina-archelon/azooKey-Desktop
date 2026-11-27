@@ -45,6 +45,8 @@ struct MixedLanguageLexicon {
     private(set) var words: Set<String> = []
     private(set) var technicalWords: Set<String> = []
     private(set) var maximumLength = 0
+    // 小文字の照合キーと異なる辞書表記だけを保持する。
+    private var spellings: [String: String] = [:]
     private var sortedWords: [String] = []
     private var sortedTechnicalWords: [String] = []
 
@@ -80,6 +82,7 @@ struct MixedLanguageLexicon {
                     continue
                 }
                 self.words.insert(word)
+                self.spellings[word] = word == field ? nil : String(field)
                 if technical {
                     self.technicalWords.insert(word)
                 }
@@ -90,6 +93,16 @@ struct MixedLanguageLexicon {
 
     static func isWordByte(_ byte: UInt8) -> Bool {
         (97...122).contains(byte) || (48...57).contains(byte) || [39, 43, 35, 45, 46, 95].contains(byte)
+    }
+
+    func displayText(for word: String, typed: String) -> String {
+        guard let spelling = self.spellings[word] else {
+            return typed + word.dropFirst(typed.count)
+        }
+        let prefix = zip(typed, spelling).map { input, dictionary in
+            input.isUppercase ? input : dictionary
+        }
+        return String(prefix) + spelling.dropFirst(typed.count)
     }
 
     struct Span: Sendable {
@@ -143,7 +156,7 @@ struct MixedLanguageLexicon {
                 : []
             for word in Set(dictionary).union(learned) where word.count > prefix.count {
                 completions.append(.init(
-                    span: .init(range: start..<characters.count, text: typed + word.dropFirst(prefix.count), score: word.count * word.count - 9),
+                    span: .init(range: start..<characters.count, text: self.displayText(for: word, typed: typed), score: word.count * word.count - 9),
                     learned: learnedWords.contains(word), technical: self.technicalWords.contains(word)
                 ))
             }
@@ -161,7 +174,7 @@ struct MixedLanguageLexicon {
             if $0.span.text.count != $1.span.text.count {
                 return $0.span.text.count < $1.span.text.count
             }
-            return $0.span.text < $1.span.text
+            return $0.span.text.lowercased() < $1.span.text.lowercased()
         }
         var expanded: [[Span]] = []
         for completion in completions.prefix(8) {
@@ -244,7 +257,7 @@ struct MixedLanguageLexicon {
                     let length = end + 1 - start
                     matches.append(.init(
                         range: start..<end + 1,
-                        text: String(characters[start...end]),
+                        text: self.displayText(for: word, typed: String(characters[start...end])),
                         score: length * length - 9 + (self.technicalWords.contains(word) || learnedWords.contains(word) ? 4 : 0)
                     ))
                 }

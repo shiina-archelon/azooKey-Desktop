@@ -108,7 +108,7 @@ actor MixedLanguageCandidateGenerator {
         let options = self.options(nBest: 10, predicting: false)
         let baseline = self.fullCandidates(for: input, options: options).first.map { Double($0.value) } ?? -.infinity
         var scoreCache: [String: Double] = [:]
-        var seenReadings: Set<String> = [input.convertTarget]
+        var seenReadings: Set<String> = []
         var readings: [Reading] = []
         for (index, variant) in variants.enumerated() {
             try Task.checkCancellation()
@@ -119,7 +119,7 @@ actor MixedLanguageCandidateGenerator {
                 )
             }
             let mixed = Self.replacing(input, spans: spans, replacement: .completed)
-            guard seenReadings.insert(mixed.convertTarget).inserted else {
+            guard mixed.convertTarget != input.convertTarget, seenReadings.insert(mixed.convertTarget.lowercased()).inserted else {
                 continue
             }
             let scoringInput = Self.replacing(input, spans: spans, replacement: .placeholder)
@@ -139,7 +139,7 @@ actor MixedLanguageCandidateGenerator {
                 input: mixed, typedInput: completingWords ? Self.replacing(input, spans: spans, replacement: .typed) : mixed,
                 score: score, words: words,
                 learnedCount: words.filter { learnedWords.contains($0.lowercased()) }.count,
-                plausibleWords: spans.allSatisfy { $0.text.count > 1 || $0.text == $0.text.uppercased() },
+                plausibleWords: variant.allSatisfy { $0.text.count > 1 || characters[$0.range.lowerBound].isUppercase },
                 hasLongWord: spans.contains { $0.text.count >= 3 },
                 acronymCount: acronymCount,
                 index: index
@@ -217,7 +217,9 @@ actor MixedLanguageCandidateGenerator {
             if word.count >= 2, lexicon.words.contains(word.lowercased()) || learnedWords.contains(word.lowercased()) {
                 let range = lexicon.technicalWord(containing: start..<index, in: characters, learnedWords: learnedWords)
                 if spans.last.map({ $0.range.upperBound <= range.lowerBound }) ?? true {
-                    spans.append(.init(range: range, text: String(characters[range].compactMap { $0 }), score: 0))
+                    let typed = String(characters[range].compactMap { $0 })
+                    let text = lexicon.displayText(for: typed.lowercased(), typed: typed)
+                    spans.append(.init(range: range, text: text, score: 0))
                     index = range.upperBound
                 }
             }
@@ -276,7 +278,7 @@ actor MixedLanguageCandidateGenerator {
 
     private static func isExplicitAcronym(_ span: MixedLanguageLexicon.Span, in characters: [Character]) -> Bool {
         guard span.range.count > 1, span.range.count == span.text.count,
-              span.text.allSatisfy({ $0.isASCII && $0.isUppercase }) else { return false }
+              characters[span.range].allSatisfy({ $0.isASCII && $0.isUppercase }) else { return false }
         let start = span.range.lowerBound
         let end = span.range.upperBound
         return (start == 0 || !characters[start - 1].isUppercase)
@@ -332,7 +334,10 @@ actor MixedLanguageCandidateGenerator {
                     elements += "テスト".map { .init(character: $0, inputStyle: .direct) }
                 } else {
                     let original = input.input[span.range].filter { $0.piece != .compositionSeparator }
-                    elements += original.map { .init(piece: $0.piece, inputStyle: .direct) }
+                    elements += zip(original, span.text).map { element, character in
+                        let piece = Self.rawCharacter(of: element.piece) == character ? element.piece : .character(character)
+                        return .init(piece: piece, inputStyle: .direct)
+                    }
                     if replacement == .completed {
                         elements += span.text.dropFirst(original.count).map { .init(character: $0, inputStyle: .direct) }
                     }
