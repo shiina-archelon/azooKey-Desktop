@@ -322,7 +322,8 @@ actor TypoCorrectionPredictionGenerator {
             remaining.remove(at: index)
             addReading(Self.reading(for: remaining), cost: 0.5)
         }
-        for repair in Self.detachedVoicingRepairs(for: originalReading) {
+        let detachedVoicingRepairs = Self.detachedVoicingRepairs(for: originalReading)
+        for repair in detachedVoicingRepairs {
             addReading(repair.reading, cost: repair.cost)
         }
         var lastOccurrence: [Character: Int] = [:]
@@ -336,6 +337,11 @@ actor TypoCorrectionPredictionGenerator {
             let reading = alternative.input.convertTarget.toHiragana()
             oneKeyReadings.insert(reading)
             addReading(reading, cost: alternative.cost)
+            if !detachedVoicingRepairs.isEmpty {
+                for repair in Self.detachedVoicingRepairs(for: reading) {
+                    addReading(repair.reading, cost: alternative.cost + repair.cost)
+                }
+            }
             if let next = nextOccurrence[alternative.index] {
                 var pieces = alternative.input.input
                 pieces[next].piece = pieces[alternative.index].piece

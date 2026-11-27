@@ -1,5 +1,5 @@
 #if os(macOS)
-import Core
+@testable import Core
 import EfficientNGram
 import Foundation
 import KanaKanjiConverterModuleWithDefaultDictionary
@@ -56,5 +56,41 @@ func spaceOffersAdjacentKeyCorrectionWhenLiteralKanaLeadsDictionaryConversion() 
         try await Task.sleep(for: .milliseconds(25))
     }
     Issue.record("Spaceで開く変換候補一覧に「複数」がありません。")
+}
+
+@Test(.timeLimit(.minutes(1)))
+func predictionCombinesAdjacentKeyCorrectionWithRemovingAStrayVoicingMark() async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    let models = DebugTypoCorrectionWeights.modelDirectoryURL(azooKeyApplicationSupportDirectoryURL: directory)
+    try FileManager.default.createDirectory(at: models, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+
+    let corpus = [("エンキデ", 24), ("オンキデ", 8), ("オンキデ゜", 3)].flatMap { reading, count in
+        Array(repeating: "\u{EE00}" + reading, count: count)
+    }
+    trainNGram(lines: corpus, n: 5, baseFilePattern: "lm", outputDir: models.path, resumeFilePattern: nil)
+
+    let tableURL = directory.appendingPathComponent("input.tsv")
+    try "5\tえ\n6\tお\ny\tん\ng\tき\nw\tて\n「\t゛\n」\t゜\nて「\tで\n"
+        .write(to: tableURL, atomically: true, encoding: .utf8)
+    let tableName = "typing-correction-voicing-\(UUID())"
+    InputStyleManager.registerInputStyle(table: try InputStyleManager.loadTable(from: tableURL), for: tableName)
+    let style = InputStyle.mapped(id: .tableName(tableName))
+    var input = ComposingText()
+    input.insertAtCursorPosition("6ygw「」", inputStyle: style)
+    #expect(input.convertTarget == "おんきで゜")
+
+    let options = ConvertRequestOptions(
+        requireJapanesePrediction: .disabled, requireEnglishPrediction: .disabled, keyboardLanguage: .ja_JP,
+        learningType: .nothing, memoryDirectoryURL: directory, sharedContainerURL: directory,
+        textReplacer: .withDefaultEmojiDictionary(), specialCandidateProviders: KanaKanjiConverter.defaultSpecialCandidateProviders,
+        metadata: nil
+    )
+    let corrections = try await TypoCorrectionPredictionGenerator().corrections(
+        for: input, inputStyle: style, keyboardLayout: .qwerty,
+        previousDisplay: "音着で゜", leftSideContext: "", modelDirectory: models,
+        options: options, afterBackspace: false, presentation: .prediction, onInitialCandidates: { _ in }
+    )
+    #expect(corrections.prefix(3).map(\.candidate.text).contains("延期で"))
 }
 #endif
