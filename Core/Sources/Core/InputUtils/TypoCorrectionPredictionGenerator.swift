@@ -37,6 +37,7 @@ actor TypoCorrectionPredictionGenerator {
             .init(prefix: modelDirectory.appendingPathComponent("lm_").path)
         )
         let originalReading = input.convertTarget.toHiragana()
+        let detachedVoicingRepairs = Self.detachedVoicingRepairs(for: originalReading)
         let containsKana = originalReading.unicodeScalars.contains { (0x3041...0x3096).contains($0.value) }
         let english = containsKana ? Self.englishRuns(in: originalReading) : []
         var segmentScores: [String: [Substring: Float]] = [:]
@@ -88,7 +89,9 @@ actor TypoCorrectionPredictionGenerator {
             return readingScore(reading).map { $0 - penaltyPerUnitCost * cost }
         }
 
-        let layout = TypoKeyboardLayout.layout(for: keyboardLayout)
+        let usesKanaBrackets = Self.reading(for: [.init(piece: Self.replacementKey("「"), inputStyle: inputStyle)]) == "゛"
+            && Self.reading(for: [.init(piece: Self.replacementKey("」"), inputStyle: inputStyle)]) == "゜"
+        let layout = TypoKeyboardLayout.layout(for: keyboardLayout, usesKanaBrackets: usesKanaBrackets)
         var costs: [String: Float] = [:]
         var oneKeyReadings: Set<String> = []
         func addReading(_ reading: String, cost: Float) {
@@ -230,8 +233,10 @@ actor TypoCorrectionPredictionGenerator {
                 $0.score == $1.score ? $0.reading < $1.reading : $0.score > $1.score
             }
             var corrections: [TypoCorrection] = []
-            let readingLimit = 3
-            let spellingLimit = presentation == .conversion ? 2 : 4
+            // 分離した濁点・半濁点の訂正では、表記候補の1枠を別の読みに割り当てる。
+            let extraReading = presentation == .prediction && includeSpellingAlternatives && !detachedVoicingRepairs.isEmpty ? 1 : 0
+            let readingLimit = 3 + extraReading
+            let spellingLimit = presentation == .conversion ? 2 : 4 - extraReading
             var spellingAlternatives = [[TypoCorrection]](repeating: [], count: spellingLimit)
             var replaceableSpelling: (rank: Int, offset: Int)?
             var sharedCorrectionPosition: Int?
@@ -310,7 +315,7 @@ actor TypoCorrectionPredictionGenerator {
         }
 
         let keys = Self.keyStrokes(in: input, inputStyle: inputStyle)
-        let physicalKeys = Dictionary(uniqueKeysWithValues: keys.map { ($0.index, layout.unshiftedKeys[$0.raw] ?? $0.raw) })
+        let physicalKeys = Dictionary(uniqueKeysWithValues: keys.map { ($0.index, layout.physicalKey(for: $0.raw)) })
         for (index, key) in physicalKeys {
             try Task.checkCancellation()
             let previous = physicalKeys[index - 1]
@@ -322,7 +327,6 @@ actor TypoCorrectionPredictionGenerator {
             remaining.remove(at: index)
             addReading(Self.reading(for: remaining), cost: 0.5)
         }
-        let detachedVoicingRepairs = Self.detachedVoicingRepairs(for: originalReading)
         for repair in detachedVoicingRepairs {
             addReading(repair.reading, cost: repair.cost)
         }
@@ -340,6 +344,14 @@ actor TypoCorrectionPredictionGenerator {
             if !detachedVoicingRepairs.isEmpty {
                 for repair in Self.detachedVoicingRepairs(for: reading) {
                     addReading(repair.reading, cost: alternative.cost + repair.cost)
+                }
+                if let originalKey = physicalKeys[alternative.index],
+                   let replacementKey = [alternative.input.input[alternative.index].piece].inputString(preferIntention: false).first,
+                   layout.isKanaBracketSwap(from: originalKey, to: replacementKey),
+                   !reading.contains(where: { Self.detachedVoicingMarks[$0] != nil }) {
+                    for refinement in try Self.nearbyInputs(for: alternative.input, layout: layout, inputStyle: inputStyle, excluding: alternative.index) {
+                        addReading(refinement.input.convertTarget.toHiragana(), cost: alternative.cost + refinement.cost)
+                    }
                 }
             }
             if let next = nextOccurrence[alternative.index] {
@@ -366,7 +378,7 @@ actor TypoCorrectionPredictionGenerator {
             for shift in layout.shifts {
                 try Task.checkCancellation()
                 let replacements = keys.compactMap { index, raw -> (Int, InputPiece)? in
-                    let key = layout.unshiftedKeys[raw] ?? raw
+                    let key = layout.physicalKey(for: raw)
                     guard let target = shift[key] else {
                         return nil
                     }
@@ -526,7 +538,7 @@ actor TypoCorrectionPredictionGenerator {
         }
         for (index, raw) in Self.keyStrokes(in: input, inputStyle: inputStyle) where index != excludedIndex {
             try Task.checkCancellation()
-            let key = layout.unshiftedKeys[raw] ?? raw
+            let key = layout.physicalKey(for: raw)
             guard let adjacent = layout.neighbors[key] else { continue }
             for neighbor in adjacent {
                 let replacement = layout.character(for: neighbor.key, matchingShiftOf: raw)

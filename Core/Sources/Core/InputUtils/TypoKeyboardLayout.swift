@@ -11,14 +11,33 @@ enum TypoKeyboardLayout {
         let shifts: [[Character: Character]]
         let shiftedKeys: [Character: Character]
         let unshiftedKeys: [Character: Character]
+        fileprivate(set) var usesKanaBrackets = false
 
-        func character(for key: Character, matchingShiftOf original: Character) -> Character {
-            guard self.unshiftedKeys[original] != nil else {
+        func physicalKey(for raw: Character) -> Character {
+            if self.usesKanaBrackets, let key = TypoKeyboardLayout.physicalBracketNames[raw] {
                 return key
             }
-            return self.shiftedKeys[key] ?? key
+            return self.unshiftedKeys[raw] ?? raw
+        }
+
+        func character(for key: Character, matchingShiftOf original: Character) -> Character {
+            if self.unshiftedKeys[original] != nil, let shifted = self.shiftedKeys[key] {
+                return shifted
+            }
+            return self.usesKanaBrackets ? TypoKeyboardLayout.kanaBracketNames[key] ?? key : key
+        }
+
+        func isKanaBracketSwap(from physicalKey: Character, to raw: Character) -> Bool {
+            guard self.usesKanaBrackets, TypoKeyboardLayout.kanaBracketNames[physicalKey] != nil,
+                  let replacement = TypoKeyboardLayout.physicalBracketNames[raw] else {
+                return false
+            }
+            return replacement != physicalKey
         }
     }
+
+    private static let physicalBracketNames: [Character: Character] = ["「": "[", "」": "]"]
+    private static let kanaBracketNames = Dictionary(uniqueKeysWithValues: physicalBracketNames.map { ($0.value, $0.key) })
 
     private static let qwertyRows = ["`1234567890-=", "qwertyuiop[]\\", "asdfghjkl;'", "zxcvbnm,./"]
     private static let shiftedQwertyRows = ["~!@#$%^&*()_+", "QWERTYUIOP{}|", "ASDFGHJKL:\"", "ZXCVBNM<>?"]
@@ -33,17 +52,20 @@ enum TypoKeyboardLayout {
         shiftedRows: ["~!@#$%^&*(){}", "\"<>PYFGCRL?+|", "AOEUIDHTNS_", ":QJKXBMWVZ"]
     )
 
-    static func layout(for layout: Config.KeyboardLayout.Value) -> Layout {
+    static func layout(for layout: Config.KeyboardLayout.Value, usesKanaBrackets: Bool) -> Layout {
+        var result: Layout
         switch layout {
         case .qwerty, .australian:
-            self.qwerty
+            result = self.qwerty
         case .british:
-            self.british
+            result = self.british
         case .colemak:
-            self.colemak
+            result = self.colemak
         case .dvorak, .dvorakQwertyCommand:
-            self.dvorak
+            return self.dvorak
         }
+        result.usesKanaBrackets = usesKanaBrackets
+        return result
     }
 
     private static func makeLayout(rows: [String], shiftedRows: [String]) -> Layout {

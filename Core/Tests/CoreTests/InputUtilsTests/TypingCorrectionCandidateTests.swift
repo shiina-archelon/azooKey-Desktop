@@ -58,14 +58,14 @@ func spaceOffersAdjacentKeyCorrectionWhenLiteralKanaLeadsDictionaryConversion() 
     Issue.record("Spaceで開く変換候補一覧に「複数」がありません。")
 }
 
-@Test(.timeLimit(.minutes(1)))
-func predictionCombinesAdjacentKeyCorrectionWithRemovingAStrayVoicingMark() async throws {
+@Test(.serialized, .timeLimit(.minutes(1)), arguments: [("6ygw「」", "おんきで゜"), ("6ygw」", "おんきて゜")])
+func predictionCombinesAdjacentKeyCorrectionWithVoicingMarkRepair(keys: String, originalReading: String) async throws {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
     let models = DebugTypoCorrectionWeights.modelDirectoryURL(azooKeyApplicationSupportDirectoryURL: directory)
     try FileManager.default.createDirectory(at: models, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: directory) }
 
-    let corpus = [("エンキデ", 24), ("オンキデ", 8), ("オンキデ゜", 3)].flatMap { reading, count in
+    let corpus = [("エンキデ", 24), ("オンキデ", 8), (originalReading.toKatakana(), 3)].flatMap { reading, count in
         Array(repeating: "\u{EE00}" + reading, count: count)
     }
     trainNGram(lines: corpus, n: 5, baseFilePattern: "lm", outputDir: models.path, resumeFilePattern: nil)
@@ -77,8 +77,8 @@ func predictionCombinesAdjacentKeyCorrectionWithRemovingAStrayVoicingMark() asyn
     InputStyleManager.registerInputStyle(table: try InputStyleManager.loadTable(from: tableURL), for: tableName)
     let style = InputStyle.mapped(id: .tableName(tableName))
     var input = ComposingText()
-    input.insertAtCursorPosition("6ygw「」", inputStyle: style)
-    #expect(input.convertTarget == "おんきで゜")
+    input.insertAtCursorPosition(keys, inputStyle: style)
+    #expect(input.convertTarget == originalReading)
 
     let options = ConvertRequestOptions(
         requireJapanesePrediction: .disabled, requireEnglishPrediction: .disabled, keyboardLanguage: .ja_JP,
@@ -88,9 +88,9 @@ func predictionCombinesAdjacentKeyCorrectionWithRemovingAStrayVoicingMark() asyn
     )
     let corrections = try await TypoCorrectionPredictionGenerator().corrections(
         for: input, inputStyle: style, keyboardLayout: .qwerty,
-        previousDisplay: "音着で゜", leftSideContext: "", modelDirectory: models,
+        previousDisplay: originalReading, leftSideContext: "", modelDirectory: models,
         options: options, afterBackspace: false, presentation: .prediction, onInitialCandidates: { _ in }
     )
-    #expect(corrections.prefix(3).map(\.candidate.text).contains("延期で"))
+    #expect(corrections.prefix(4).map(\.candidate.text).contains("延期で"))
 }
 #endif
