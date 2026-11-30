@@ -55,6 +55,7 @@ actor MixedLanguageCandidateGenerator {
         }
         let interpretations = try self.generate(for: input, lexicon: lexicon, learnedWords: learnedWords, completingWords: true).filter(\.preferred)
         var predictions: [MixedLanguageCandidate] = []
+        var alternateSpelling: MixedLanguageCandidate?
         var seen: Set<String> = []
         for mixed in interpretations.prefix(4) {
             try Task.checkCancellation()
@@ -70,17 +71,32 @@ actor MixedLanguageCandidateGenerator {
                     let ruby = $0.data.map(\.ruby).joined().toHiragana()
                     return ruby.hasPrefix(target) && ruby.count > target.count
                 }
+                if continuations.isEmpty, alternateSpelling == nil {
+                    // 予測枠に余裕があれば、英字表記を保ったまま同じ読みの別表記を出す。
+                    let separatesEnglish: (Character) -> Bool = { !$0.isASCII || !($0.isLetter || $0.isNumber) }
+                    let english = target.split(whereSeparator: separatesEnglish)
+                    if let alternate = result.mainResults.first(where: {
+                        $0.text != mixed.candidate.text
+                            && $0.data.map(\.ruby).joined().toHiragana() == target
+                            && $0.text.split(whereSeparator: separatesEnglish) == english
+                    }) {
+                        alternateSpelling = mixed
+                        alternateSpelling?.candidate = alternate
+                    }
+                }
                 candidates = continuations.isEmpty ? [mixed.candidate] : continuations
             }
             for candidate in candidates where seen.insert(candidate.text).inserted {
-                predictions.append(.init(
-                    candidate: candidate, input: mixed.input, englishWords: mixed.englishWords,
-                    preferred: true, preservesAcronym: mixed.preservesAcronym
-                ))
+                var prediction = mixed
+                prediction.candidate = candidate
+                predictions.append(prediction)
                 if predictions.count == 2 {
                     return predictions
                 }
             }
+        }
+        if let alternateSpelling, seen.insert(alternateSpelling.candidate.text).inserted {
+            predictions.append(alternateSpelling)
         }
         return predictions
     }

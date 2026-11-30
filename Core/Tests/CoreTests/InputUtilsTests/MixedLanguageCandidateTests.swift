@@ -376,6 +376,36 @@ struct MixedLanguageCandidateTests {
     }
 
     @MainActor
+    @Test func offersAnotherSpellingForTheJapanesePartOfAMixedPrediction() async throws {
+        let previous = Config.MixedLanguageCandidates().value
+        let previousPrediction = Config.DebugPredictiveTyping().value
+        defer {
+            Config.MixedLanguageCandidates().value = previous
+            Config.DebugPredictiveTyping().value = previousPrediction
+        }
+        Config.MixedLanguageCandidates().value = true
+        Config.DebugPredictiveTyping().value = true
+
+        let tableURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".tsv")
+        defer { try? FileManager.default.removeItem(at: tableURL) }
+        try "c\tそ\nh\tく\na\tち\nt\tか\ng\tき\np\tせ\ne\tい\n;\tれ\nq\tた\nk\tの\n9\tよ\n"
+            .write(to: tableURL, atomically: true, encoding: .utf8)
+        let name = "mixed-prediction-spelling-\(UUID())"
+        InputStyleManager.registerInputStyle(table: try InputStyleManager.loadTable(from: tableURL), for: name)
+        let manager = try self.manager()
+        defer { manager.stopComposition() }
+        await self.changeCandidates(manager, delegate: MixedLanguageDelegate()) {
+            manager.insertAtCursorPosition("chatgpte;qk9", inputStyle: .mapped(id: .tableName(name)))
+        }
+        let predictions = manager.requestPreferredPredictionCandidates().prefix(9)
+        #expect(predictions.contains { $0.displayText == "ChatGPT淹れたのよ" })
+        let candidate = try #require(predictions.first { $0.displayText == "ChatGPT入れたのよ" })
+        #expect(candidate.isMixedLanguage)
+        manager.acceptPredictionCandidate(candidate)
+        #expect(manager.convertTarget == "ChatGPTいれたのよ")
+    }
+
+    @MainActor
     @Test(arguments: [("githu", "GitHub"), ("githU", "GitHUb")])
     func acceptsAnEnglishCompletionAndContinuesCustomInput(typed: String, expected: String) async throws {
         let previous = Config.MixedLanguageCandidates().value
