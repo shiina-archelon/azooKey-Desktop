@@ -221,22 +221,39 @@ actor TypoCorrectionPredictionGenerator {
         // swiftlint:disable:next cyclomatic_complexity
         func makeCorrections(includeSpellingAlternatives: Bool) throws -> [TypoCorrection] {
             let usesDictionaryAlternative = presentation != .mixedPrediction && includeSpellingAlternatives && english.isEmpty
+            let startsWithDetachedVoicingMark = originalReading.first.flatMap { Self.detachedVoicingMarks[$0] } != nil
+            // 先頭の記号を除いた読みも、置き換えた読みと同じ辞書スコアで比べる。
+            let usesDictionaryScores = includeSpellingAlternatives && startsWithDetachedVoicingMark
+            var scoringOptions = dictionaryOptions
+            scoringOptions.N_best = 1
             var ranked: [(reading: String, score: Float)] = []
+            var dictionaryScores: [String: Float] = [:]
             for (reading, cost) in costs {
                 try Task.checkCancellation()
                 if let score = correctionScore(reading, cost: cost),
                    score > baseline || (usesDictionaryAlternative && oneKeyReadings.contains(reading)) {
                     ranked.append((reading, score))
+                    if usesDictionaryScores, score > baseline {
+                        var corrected = ComposingText()
+                        corrected.insertAtCursorPosition(reading, inputStyle: .direct)
+                        dictionaryScores[reading] = convertedCandidates(for: corrected, options: scoringOptions).first?.value
+                    }
                 }
             }
             ranked.sort {
-                $0.score == $1.score ? $0.reading < $1.reading : $0.score > $1.score
+                let left = dictionaryScores[$0.reading, default: -.infinity]
+                let right = dictionaryScores[$1.reading, default: -.infinity]
+                if left != right {
+                    return left > right
+                }
+                return $0.score == $1.score ? $0.reading < $1.reading : $0.score > $1.score
             }
-            var corrections: [TypoCorrection] = []
             // 分離した濁点・半濁点の訂正では、候補に出す読みを増やす。
             let extraReading = includeSpellingAlternatives && !detachedVoicingRepairs.isEmpty ? 1 : 0
             let readingLimit = 3 + extraReading
             let spellingLimit = presentation == .conversion ? 2 : 4 - extraReading
+
+            var corrections: [TypoCorrection] = []
             var spellingAlternatives = [[TypoCorrection]](repeating: [], count: spellingLimit)
             var replaceableSpelling: (rank: Int, offset: Int)?
             var sharedCorrectionPosition: Int?

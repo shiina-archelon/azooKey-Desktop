@@ -9,14 +9,14 @@ private struct SpaceTypingCorrectionCase: Sendable {
     let table: String
     let keys: String
     let reading: String
-    let correction: String
+    let corrections: [String]
     let corpus: [(reading: String, count: Int)]
 
     static let adjacentKey = Self(
         table: "2\tふ\n3\tあ\n4\tう\nh\tく\nr\tす\n",
         keys: "3hr4",
         reading: "あくすう",
-        correction: "複数",
+        corrections: ["複数"],
         corpus: [("アクスウ", 8), ("フクスウ", 4), ("アクウ", 12), ("アンスウ", 16), ("アクスイ", 12), ("アクス", 16)]
     )
 
@@ -24,13 +24,23 @@ private struct SpaceTypingCorrectionCase: Sendable {
         table: "5\tえ\n6\tお\ny\tん\ng\tき\nw\tて\nr\tす\nt\tか\n「\t゛\n」\t゜\nて「\tで\n",
         keys: "6ygw」",
         reading: "おんきて゜",
-        correction: "延期で",
+        corrections: ["延期で"],
         corpus: [("オンステ", 64), ("オキキデ", 32), ("カンキデ", 24), ("エンキデ", 12), ("オンキデ", 4), ("オンキテ゜", 2)]
+    )
+
+    static let leadingVoicingMark = Self(
+        table: "p\tせ\n’\tけ\nZ\tっ\nw\tて\ne\tい\nq\tた\ns\tと\n「\t゛\n」\t゜\nて「\tで\nた「\tだ\nと「\tど\n",
+        keys: "「Zwew「",
+        reading: "゛っていで",
+        corrections: ["設定で", "決定で"],
+        corpus: [("ッテイイ", 64), ("ッテイテ", 48), ("ッテイド", 40), ("ッテイダ", 32), ("ケッテイデ", 18), ("セッテイデ", 12), ("゛ッテイデ", 2)]
     )
 }
 
 @MainActor
-@Test(.serialized, .timeLimit(.minutes(1)), arguments: [SpaceTypingCorrectionCase.adjacentKey, .detachedVoicingMark])
+@Test(.serialized, .timeLimit(.minutes(1)), arguments: [
+    SpaceTypingCorrectionCase.adjacentKey, .detachedVoicingMark, .leadingVoicingMark
+])
 private func spaceShowsTypingCorrectionOnTheFirstPage(fixture: SpaceTypingCorrectionCase) async throws {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
     let models = DebugTypoCorrectionWeights.modelDirectoryURL(azooKeyApplicationSupportDirectoryURL: directory)
@@ -67,16 +77,21 @@ private func spaceShowsTypingCorrectionOnTheFirstPage(fixture: SpaceTypingCorrec
 
     let deadline = ContinuousClock.now + .seconds(15)
     while ContinuousClock.now < deadline {
-        if case let .selecting(candidates, _) = manager.getCurrentCandidateWindow(inputState: .selecting),
-           let index = candidates.prefix(9).firstIndex(where: { $0.text == fixture.correction }) {
-            #expect(manager.makeCandidatePresentations(candidates)[index].displayContext.annotationText == "訂正")
-            manager.requestSelectingRow(index)
-            #expect(manager.commitMarkedText(inputState: .selecting) == fixture.correction)
-            return
+        if case let .selecting(candidates, _) = manager.getCurrentCandidateWindow(inputState: .selecting) {
+            let rows = manager.makeCandidatePresentations(candidates)
+            let indices = rows.prefix(9).indices.filter { index in
+                rows[index].displayContext.annotationText == "訂正" && fixture.corrections.contains(rows[index].candidate.text)
+            }
+            if indices.count == fixture.corrections.count {
+                #expect(indices.map { rows[$0].candidate.text } == fixture.corrections)
+                manager.requestSelectingRow(try #require(indices.first))
+                #expect(manager.commitMarkedText(inputState: .selecting) == fixture.corrections[0])
+                return
+            }
         }
         try await Task.sleep(for: .milliseconds(25))
     }
-    Issue.record("Spaceで開く変換候補一覧の最初の9件に「\(fixture.correction)」がありません。")
+    Issue.record("Spaceで開く変換候補一覧の最初の9件にすべての訂正候補がありません（\(fixture.corrections)）。")
 }
 
 @Test(.serialized, .timeLimit(.minutes(1)), arguments: [("6ygw「」", "おんきで゜"), ("6ygw」", "おんきて゜")])
