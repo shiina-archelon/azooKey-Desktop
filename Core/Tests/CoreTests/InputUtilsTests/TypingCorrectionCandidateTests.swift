@@ -173,4 +173,48 @@ func predictionCombinesAdjacentKeyCorrectionWithVoicingMarkRepair(keys: String, 
     )
     #expect(corrections.prefix(4).map(\.candidate.text).contains("延期で"))
 }
+
+@MainActor
+@Test(.timeLimit(.minutes(1)))
+func predictionKeepsTheBestConvertedCorrectionWhenTheSearchWidens() async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    let models = DebugTypoCorrectionWeights.modelDirectoryURL(azooKeyApplicationSupportDirectoryURL: directory)
+    try FileManager.default.createDirectory(at: models, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+
+    let corpus = [
+        ("ワゾンニナッタノハ", 100), ("ワゾクニナッテノハ", 80), ("セゾンニナッタノハ", 60), ("ホゾンニナッタノハ", 18),
+        ("ワゾンニナッテノハ", 10), ("セゾンニナッテノハ", 7), ("ホゾンニナッテノハ", 3)
+    ].flatMap { reading, count in Array(repeating: "\u{EE00}" + reading, count: count) }
+    trainNGram(lines: corpus, n: 5, baseFilePattern: "lm", outputDir: models.path, resumeFilePattern: nil)
+
+    let tableURL = directory.appendingPathComponent("input.tsv")
+    try ("-\tほ\n0\tわ\np\tせ\nc\tそ\ny\tん\nh\tく\ni\tに\nu\tな\nZ\tっ\nw\tて\nq\tた\nk\tの\nf\tは\n"
+         + "「\t゛\n」\t゜\nそ「\tぞ\n").write(to: tableURL, atomically: true, encoding: .utf8)
+    let name = "typing-correction-ranking-\(UUID())"
+    InputStyleManager.registerInputStyle(table: try InputStyleManager.loadTable(from: tableURL), for: name)
+    let style = InputStyle.mapped(id: .tableName(name))
+    var input = ComposingText()
+    input.insertAtCursorPosition("-c「yiuZwkf", inputStyle: style)
+    #expect(input.convertTarget == "ほぞんになってのは")
+
+    let options = ConvertRequestOptions(
+        requireJapanesePrediction: .disabled, requireEnglishPrediction: .disabled, keyboardLanguage: .ja_JP,
+        learningType: .nothing, memoryDirectoryURL: directory, sharedContainerURL: directory,
+        textReplacer: .withDefaultEmojiDictionary(), specialCandidateProviders: KanaKanjiConverter.defaultSpecialCandidateProviders,
+        metadata: nil
+    )
+    var published: [[String]] = []
+    let final = try await TypoCorrectionPredictionGenerator().corrections(
+        for: input, inputStyle: style, keyboardLayout: .qwerty,
+        previousDisplay: "保存になってのは", leftSideContext: "", modelDirectory: models,
+        options: options, afterBackspace: false, presentation: .prediction
+    ) { corrections in
+        published.append(corrections.map(\.candidate.text))
+    }
+    #expect(published.count >= 2)
+    let intended = "保存になったのは"
+    #expect(published.allSatisfy { $0.first == intended })
+    #expect(final.first?.candidate.text == intended)
+}
 #endif

@@ -56,7 +56,6 @@ actor TypoCorrectionPredictionGenerator {
             && Self.reading(for: [.init(piece: Self.replacementKey("」"), inputStyle: inputStyle)]) == "゜"
         let layout = TypoKeyboardLayout.layout(for: keyboardLayout, usesKanaBrackets: usesKanaBrackets)
         var costs: [String: Float] = [:]
-        var oneKeyReadings: Set<String> = []
         func isCorrectionReading(_ reading: String) -> Bool {
             reading.count >= 2 && reading != originalReading
                 && !reading.contains(where: { Self.detachedVoicingMarks[$0] != nil })
@@ -109,10 +108,9 @@ actor TypoCorrectionPredictionGenerator {
             }
         }
 
-        guard let baseline = readingScore(originalReading) else {
+        guard readingScore(originalReading) != nil else {
             return []
         }
-        var seenSurfaces: Set<String> = [previousDisplay]
         var conversionOptions = options
         conversionOptions.learningType = .nothing
         conversionOptions.shouldResetMemory = false
@@ -133,180 +131,85 @@ actor TypoCorrectionPredictionGenerator {
             }
         }
 
-        func dictionaryAlternative(
-            for readings: [String], excluding excludedSurfaces: Set<String>
-        ) throws -> TypoCorrection? {
-            guard !readings.isEmpty else {
-                return nil
-            }
-            var original = ComposingText()
-            original.insertAtCursorPosition(originalReading, inputStyle: .direct)
-            let originalCandidates = convertedCandidates(for: original, options: dictionaryOptions)
-            guard let originalCandidate = originalCandidates.first(where: { $0.text.toHiragana() != originalReading }),
-                  originalCandidate.data.count > 1 else { return nil }
+        var scoringOptions = dictionaryOptions
+        scoringOptions.N_best = 1
+        var dictionaryScores: [String: Float] = [:]
 
-            var best: TypoCorrection?
-            for reading in readings {
-                try Task.checkCancellation()
-                var corrected = ComposingText()
-                corrected.insertAtCursorPosition(reading, inputStyle: .direct)
-                guard let candidate = convertedCandidates(for: corrected, options: dictionaryOptions).first,
-                      candidate.data.count == 1, candidate.data.first?.word == candidate.text,
-                      candidate.value > (best?.candidate.value ?? originalCandidate.value),
-                      !excludedSurfaces.contains(candidate.text) else { continue }
-                best = .init(reading: reading, candidate: candidate)
+        func dictionaryScore(for reading: String) -> Float {
+            if let score = dictionaryScores[reading] {
+                return score
             }
-            return best
+            var text = ComposingText()
+            text.insertAtCursorPosition(reading, inputStyle: .direct)
+            let score = convertedCandidates(for: text, options: scoringOptions).first?.value ?? -.infinity
+            dictionaryScores[reading] = score
+            return score
         }
 
-        func boundaryAlternative(
-            for reading: String, dictionary: [Candidate], excluding excludedSurfaces: Set<String>
-        ) throws -> TypoCorrection? {
-            let leadingCandidates = dictionary.prefix(3)
-            guard leadingCandidates.count == 3,
-                  let firstRuby = leadingCandidates.first?.data.first?.ruby,
-                  leadingCandidates.allSatisfy({ $0.data.count > 1 && $0.data.first?.ruby == firstRuby }) else { return nil }
-
-            func lookup(_ reading: String) -> [Candidate] {
-                var composing = ComposingText()
-                composing.insertAtCursorPosition(reading, inputStyle: .direct)
-                return convertedCandidates(for: composing, options: dictionaryOptions)
-            }
-
-            let boundary = firstRuby.count
-            var best: Candidate?
-            for split in [boundary - 1, boundary + 1] where split >= 2 && reading.count - split >= 2 {
+        func rankReadings(evaluationLimit: Int) throws -> [String] {
+            var upcoming: [(reading: String, score: Float)] = []
+            for (reading, cost) in costs where dictionaryScores[reading] == nil {
                 try Task.checkCancellation()
-                let left = lookup(String(reading.prefix(split))).prefix(3)
-                    .filter { $0.data.count == 1 && $0.data.first?.word == $0.text }
-                guard !left.isEmpty else { continue }
-                let right = lookup(String(reading.dropFirst(split))).prefix(3)
-                for prefix in left {
-                    for suffix in right {
-                        let merged = self.surfaceConverter.mergeCandidates(prefix, suffix)
-                        if !excludedSurfaces.contains(merged.text), best.map({ merged.value > $0.value }) ?? true {
-                            best = merged
-                        }
-                    }
+                if let score = correctionScore(reading, cost: cost) {
+                    upcoming.append((reading, score))
                 }
             }
-            return best.map { .init(reading: reading, candidate: $0) }
+            upcoming.sort {
+                $0.score == $1.score ? $0.reading < $1.reading : $0.score > $1.score
+            }
+
+            // 読みのスコアで辞書変換の順番を決め、表示は変換結果のスコアで並べる。
+            let originalScore = dictionaryScore(for: originalReading)
+            for (reading, _) in upcoming.prefix(evaluationLimit) {
+                try Task.checkCancellation()
+                _ = dictionaryScore(for: reading)
+            }
+            return dictionaryScores
+                .filter { $0.value > originalScore }
+                .sorted { $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value }
+                .map(\.key)
         }
 
-        // swiftlint:disable:next cyclomatic_complexity
-        func makeCorrections(includeSpellingAlternatives: Bool, preview: Bool) throws -> [TypoCorrection] {
-            let usesDictionaryAlternative = presentation != .mixedPrediction && includeSpellingAlternatives && english.isEmpty
-            let startsWithDetachedVoicingMark = originalReading.first.flatMap { Self.detachedVoicingMarks[$0] } != nil
-            // 先頭の記号を除いた読みも、置き換えた読みと同じ辞書スコアで比べる。
-            let usesDictionaryScores = includeSpellingAlternatives && startsWithDetachedVoicingMark
-            var scoringOptions = dictionaryOptions
-            scoringOptions.N_best = 1
-            var ranked: [(reading: String, score: Float)] = []
-            var dictionaryScores: [String: Float] = [:]
-            for (reading, cost) in costs {
-                try Task.checkCancellation()
-                if let score = correctionScore(reading, cost: cost),
-                   score > baseline || (usesDictionaryAlternative && oneKeyReadings.contains(reading)) {
-                    ranked.append((reading, score))
-                    if usesDictionaryScores, score > baseline {
-                        var corrected = ComposingText()
-                        corrected.insertAtCursorPosition(reading, inputStyle: .direct)
-                        dictionaryScores[reading] = convertedCandidates(for: corrected, options: scoringOptions).first?.value
-                    }
-                }
+        func spellingRankings(for reading: String) -> SpellingRankings {
+            if let cached = spellingCache[reading] {
+                return cached
             }
-            ranked.sort {
-                let left = dictionaryScores[$0.reading, default: -.infinity]
-                let right = dictionaryScores[$1.reading, default: -.infinity]
-                if left != right {
-                    return left > right
-                }
-                return $0.score == $1.score ? $0.reading < $1.reading : $0.score > $1.score
-            }
-            // 分離した濁点・半濁点の訂正では、候補に出す読みを増やす。
-            let extraReading = includeSpellingAlternatives && !detachedVoicingRepairs.isEmpty ? 1 : 0
-            let readingLimit = preview ? 1 : 3 + extraReading
-            let spellingLimit = presentation == .conversion ? 2 : 4 - extraReading
+            var corrected = ComposingText()
+            corrected.insertAtCursorPosition(reading, inputStyle: .direct)
+            let candidates = convertedCandidates(for: corrected, options: conversionOptions)
+            let dictionary = usesZenzai ? convertedCandidates(for: corrected, options: dictionaryOptions) : []
+            let spellings = usesZenzai ? Self.fuseSpellingRankings(zenzai: candidates, dictionary: dictionary) : candidates
+            let rankings = SpellingRankings(converted: candidates, dictionary: dictionary, fused: spellings)
+            spellingCache[reading] = rankings
+            return rankings
+        }
 
+        func makeCorrections(preview: Bool) throws -> [TypoCorrection] {
+            let ranked = try rankReadings(evaluationLimit: preview ? 12 : 40)
+            let readingLimit = preview ? 1 : 4
+            let spellingLimit = presentation == .conversion ? 2 : 3
+            var seenSurfaces: Set<String> = [previousDisplay]
             var corrections: [TypoCorrection] = []
             var spellingAlternatives = [[TypoCorrection]](repeating: [], count: spellingLimit)
-            var replaceableSpelling: (rank: Int, offset: Int)?
-            var sharedCorrectionPosition: Int?
-            var boundarySource: (reading: String, dictionary: [Candidate])?
-            for (reading, score) in ranked {
-                guard score > baseline else { break }
-                try Task.checkCancellation()
-                if let sharedCorrectionPosition {
-                    guard oneKeyReadings.contains(reading),
-                          let position = Self.singleCharacterChange(from: originalReading, to: reading)?.position,
-                          position != sharedCorrectionPosition else { continue }
-                }
-                let rankings: SpellingRankings
-                if let cached = spellingCache[reading] {
-                    rankings = cached
-                } else {
-                    var corrected = ComposingText()
-                    corrected.insertAtCursorPosition(reading, inputStyle: .direct)
-                    let candidates = convertedCandidates(for: corrected, options: conversionOptions)
-                    let dictionary = usesZenzai ? convertedCandidates(for: corrected, options: dictionaryOptions) : []
-                    let spellings = usesZenzai ? Self.fuseSpellingRankings(zenzai: candidates, dictionary: dictionary) : candidates
-                    rankings = .init(converted: candidates, dictionary: dictionary, fused: spellings)
-                    spellingCache[reading] = rankings
-                }
-                guard let candidate = rankings.fused.first, seenSurfaces.insert(candidate.text).inserted else { continue }
 
-                if sharedCorrectionPosition != nil, let spelling = replaceableSpelling {
-                    corrections.append(.init(reading: reading, candidate: candidate))
-                    spellingAlternatives[spelling.rank].remove(at: spelling.offset)
-                    replaceableSpelling = nil
-                    break
-                }
-                if includeSpellingAlternatives, presentation == .conversion || (corrections.isEmpty && usesZenzai) {
-                    if corrections.isEmpty, usesDictionaryAlternative, oneKeyReadings.contains(reading),
-                       Self.singleCharacterChange(from: originalReading, to: reading) != nil {
-                        boundarySource = (reading, rankings.dictionary)
-                    }
+            for reading in ranked {
+                try Task.checkCancellation()
+                let rankings = spellingRankings(for: reading)
+                guard let candidate = rankings.fused.first, seenSurfaces.insert(candidate.text).inserted else { continue }
+                corrections.append(.init(reading: reading, candidate: candidate))
+
+                if !preview, presentation == .conversion || (presentation == .prediction && corrections.count == 1 && usesZenzai) {
                     let sourceLeaders = Set([rankings.converted.first?.text, rankings.dictionary.first?.text].compactMap { $0 })
                     let alternatives = rankings.fused.dropFirst()
                     let leaders = alternatives.filter { sourceLeaders.contains($0.text) }
                     let remaining = alternatives.filter { !sourceLeaders.contains($0.text) }
                     let selected = Set((leaders + remaining).prefix(spellingLimit).map(\.text))
                     for (index, candidate) in alternatives.filter({ selected.contains($0.text) }).enumerated() {
-                        if corrections.isEmpty, !sourceLeaders.contains(candidate.text) {
-                            replaceableSpelling = (index, spellingAlternatives[index].count)
-                        }
                         spellingAlternatives[index].append(.init(reading: reading, candidate: candidate))
                     }
                 }
-                corrections.append(.init(reading: reading, candidate: candidate))
                 if corrections.count == readingLimit {
-                    guard replaceableSpelling != nil,
-                          let position = Self.singleCharacterChange(from: originalReading, to: corrections[0].reading)?.position,
-                          corrections.dropFirst().allSatisfy({
-                              Self.singleCharacterChange(from: originalReading, to: $0.reading)?.position == position
-                          }) else { break }
-                    sharedCorrectionPosition = position
-                }
-            }
-            if let spelling = replaceableSpelling {
-                // 一打の訂正は、読みの点数に加えて辞書で一語として変換した結果も使う。
-                let readings = ranked.lazy
-                    .filter {
-                        $0.score <= baseline && oneKeyReadings.contains($0.reading)
-                            && Self.singleCharacterChange(from: originalReading, to: $0.reading) != nil
-                    }
-                    .prefix(readingLimit)
-                    .map(\.reading)
-                let excludedSurfaces = seenSurfaces.union(spellingAlternatives.joined().map { $0.candidate.text })
-                let optionalSpelling = try dictionaryAlternative(for: Array(readings), excluding: excludedSurfaces)
-                    ?? boundarySource.flatMap {
-                        try boundaryAlternative(for: $0.reading, dictionary: $0.dictionary, excluding: excludedSurfaces)
-                    }
-                if let alternative = optionalSpelling {
-                    let position = corrections.firstIndex { $0.reading == alternative.reading }.map { $0 + 1 }
-                    corrections.insert(alternative, at: position ?? corrections.endIndex)
-                    seenSurfaces.insert(alternative.candidate.text)
-                    spellingAlternatives[spelling.rank].remove(at: spelling.offset)
+                    break
                 }
             }
             corrections.append(contentsOf: spellingAlternatives.joined().filter { seenSurfaces.insert($0.candidate.text).inserted })
@@ -339,7 +242,6 @@ actor TypoCorrectionPredictionGenerator {
         let nearby = try Self.nearbyInputs(for: input, layout: layout, inputStyle: inputStyle, excluding: nil)
         for alternative in nearby {
             let reading = alternative.input.convertTarget.toHiragana()
-            oneKeyReadings.insert(reading)
             addReading(reading, cost: alternative.cost)
             if !detachedVoicingRepairs.isEmpty {
                 for repair in Self.detachedVoicingRepairs(for: reading) {
@@ -380,10 +282,9 @@ actor TypoCorrectionPredictionGenerator {
                 let initialScoring = scoring
                 async let parallel = self.refinementWorker.scores(for: unscored.suffix(from: midpoint), using: initialScoring)
 
-                previewCandidates = try makeCorrections(includeSpellingAlternatives: false, preview: true)
+                previewCandidates = try makeCorrections(preview: true)
                 if !previewCandidates.isEmpty { await onCandidates(previewCandidates) }
                 try Task.checkCancellation()
-                seenSurfaces = [previousDisplay]
 
                 for reading in unscored.prefix(midpoint) {
                     try Task.checkCancellation()
@@ -396,7 +297,7 @@ actor TypoCorrectionPredictionGenerator {
                 addReading(reading, cost: cost)
             }
         }
-        let initial = try makeCorrections(includeSpellingAlternatives: presentation != .mixedPrediction, preview: false)
+        let initial = try makeCorrections(preview: false)
         guard presentation != .mixedPrediction else {
             return initial
         }
@@ -447,7 +348,7 @@ actor TypoCorrectionPredictionGenerator {
                 try addModelRepairs(to: refinement.input, cost: refinement.cost)
             }
         }
-        return initial + (try makeCorrections(includeSpellingAlternatives: false, preview: false))
+        return try makeCorrections(preview: false)
     }
 
     private static func isEnglishLetter(_ character: Character) -> Bool {
