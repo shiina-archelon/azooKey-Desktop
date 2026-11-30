@@ -94,6 +94,21 @@ public final class SegmentsManager {
     private var typoCorrections: [TypoCorrection] = []
     private var typoCorrectionTask: Task<Void, Never>?
     private var candidateCorrectionLength: Int?
+    private var deferredCandidateUpdates: [CandidateUpdate] = []
+
+    private enum CandidateUpdate {
+        case mixedPredictions([MixedLanguageCandidate])
+        case mixedConversions([MixedLanguageCandidate])
+        case mixedCorrections([TypoCorrection])
+        case corrections([TypoCorrection])
+
+        var isMixed: Bool {
+            if case .corrections = self {
+                return false
+            }
+            return true
+        }
+    }
 
     public struct PredictionCandidate: Sendable, Equatable {
         public var displayText: String
@@ -691,6 +706,7 @@ public final class SegmentsManager {
         self.mixedLanguageTask?.cancel()
         self.mixedLanguageTask = nil
         self.mixedLanguageRevision += 1
+        self.deferredCandidateUpdates.removeAll(where: \.isMixed)
         if clearCandidates {
             self.mixedLanguageCandidates = []
             self.mixedLanguagePredictions = []
@@ -715,8 +731,7 @@ public final class SegmentsManager {
                 guard let self, !Task.isCancelled, self.mixedLanguageRevision == revision else {
                     return
                 }
-                self.mixedLanguagePredictions = results
-                self.delegate?.candidatesDidChange()
+                self.publishCandidateUpdate(.mixedPredictions(results))
 
                 try await self.requestMixedLanguageTypoCorrections(for: input, using: results, revision: revision)
             } catch is CancellationError {
@@ -751,11 +766,7 @@ public final class SegmentsManager {
                         results[index].candidate.composingCount = .surfaceCount(input.convertTarget.count)
                     }
                 }
-                let selected = self.selectedCandidate
-                let existing = Set(self.standardCandidates?.map(\.text) ?? [])
-                self.mixedLanguageCandidates = results.filter { !existing.contains($0.candidate.text) }
-                self.retainCandidateSelection(selected)
-                self.delegate?.candidatesDidChange()
+                self.publishCandidateUpdate(.mixedConversions(results))
                 if self.candidateCorrectionLength != nil {
                     try await self.requestMixedLanguageTypoCorrections(
                         for: input, using: results.filter(\.preferred), revision: revision
@@ -789,12 +800,7 @@ public final class SegmentsManager {
         guard !Task.isCancelled, self.mixedLanguageRevision == revision, !corrections.isEmpty else {
             return
         }
-        let selected = self.candidateCorrectionLength != nil ? self.selectedCandidate : nil
-        self.mixedLanguageTypoCorrections = self.candidateCorrectionLength != nil
-            ? Self.uniqueTypoCorrections(corrections + self.mixedLanguageTypoCorrections)
-            : corrections
-        self.retainCandidateSelection(selected)
-        self.delegate?.candidatesDidChange()
+        self.publishCandidateUpdate(.mixedCorrections(corrections))
     }
 
     /// - note: 画面更新との整合性を保つため、この関数の実行前に左文脈を取得し、これを引数として与える
@@ -1294,6 +1300,7 @@ public final class SegmentsManager {
     private func cancelTypoCorrectionRequest(clearCandidates: Bool) {
         self.typoCorrectionTask?.cancel()
         self.typoCorrectionTask = nil
+        self.deferredCandidateUpdates.removeAll { !$0.isMixed }
         if clearCandidates {
             self.typoCorrections = []
             self.candidateCorrectionLength = nil
@@ -1307,13 +1314,42 @@ public final class SegmentsManager {
     }
 
     @MainActor
-    private func publishTypoCorrections(_ corrections: [TypoCorrection]) {
-        let selected = self.candidateCorrectionLength != nil ? self.selectedCandidate : nil
-        self.typoCorrections = self.candidateCorrectionLength != nil
-            ? Self.uniqueTypoCorrections(corrections + self.typoCorrections)
-            : corrections
+    private func publishCandidateUpdate(_ update: CandidateUpdate) {
+        self.deferredCandidateUpdates.append(update)
+        if self.delegate?.shouldDeferCandidateUpdates() != true {
+            self.flushDeferredCandidateUpdates()
+        }
+    }
+
+    @MainActor
+    @discardableResult
+    public func flushDeferredCandidateUpdates() -> Bool {
+        guard !self.deferredCandidateUpdates.isEmpty else {
+            return false
+        }
+        let selected = self.selectedCandidate
+        let updates = self.deferredCandidateUpdates
+        self.deferredCandidateUpdates.removeAll()
+        for update in updates {
+            switch update {
+            case .mixedPredictions(let predictions):
+                self.mixedLanguagePredictions = predictions
+            case .mixedConversions(let conversions):
+                let existing = Set(self.standardCandidates?.map(\.text) ?? [])
+                self.mixedLanguageCandidates = conversions.filter { !existing.contains($0.candidate.text) }
+            case .mixedCorrections(let corrections):
+                self.mixedLanguageTypoCorrections = self.candidateCorrectionLength != nil
+                    ? Self.uniqueTypoCorrections(corrections + self.mixedLanguageTypoCorrections)
+                    : corrections
+            case .corrections(let corrections):
+                self.typoCorrections = self.candidateCorrectionLength != nil
+                    ? Self.uniqueTypoCorrections(corrections + self.typoCorrections)
+                    : corrections
+            }
+        }
         self.retainCandidateSelection(selected)
         self.delegate?.candidatesDidChange()
+        return true
     }
 
     private static func uniqueTypoCorrections(_ corrections: [TypoCorrection]) -> [TypoCorrection] {
@@ -1372,11 +1408,21 @@ public final class SegmentsManager {
                     guard let self, !Task.isCancelled, Config.DebugTypoCorrection().value else {
                         return
                     }
-                    self.publishTypoCorrections(initial)
+                    self.publishCandidateUpdate(.corrections(initial))
                 }
-                guard let self, !Task.isCancelled, Config.DebugTypoCorrection().value,
-                      self.typoCorrections.map(\.candidate) != corrections.map(\.candidate) else { return }
-                self.publishTypoCorrections(corrections)
+                guard let self, !Task.isCancelled, Config.DebugTypoCorrection().value else {
+                    return
+                }
+                let latest = self.deferredCandidateUpdates.last(where: { !$0.isMixed })
+                let previous: [TypoCorrection]
+                if case .corrections(let deferred) = latest {
+                    previous = deferred
+                } else {
+                    previous = self.typoCorrections
+                }
+                if previous.map(\.candidate) != corrections.map(\.candidate) {
+                    self.publishCandidateUpdate(.corrections(corrections))
+                }
             } catch is CancellationError {
                 return
             } catch {
@@ -1484,10 +1530,12 @@ public final class SegmentsManager {
 public protocol SegmentManagerDelegate: AnyObject {
     func getLeftSideContext(maxCount: Int) -> String?
     func getRightSideContext(maxCount: Int) -> String?
+    @MainActor func shouldDeferCandidateUpdates() -> Bool
     @MainActor func candidatesDidChange()
 }
 
 public extension SegmentManagerDelegate {
+    @MainActor func shouldDeferCandidateUpdates() -> Bool { false }
     @MainActor func candidatesDidChange() {}
 }
 

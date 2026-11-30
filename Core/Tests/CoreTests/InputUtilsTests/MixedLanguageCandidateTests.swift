@@ -6,10 +6,26 @@ import Testing
 @MainActor
 private final class MixedLanguageDelegate: SegmentManagerDelegate {
     var updated: (() -> Void)?
+    var deferUpdates = false
+    private(set) var pendingPublications = 0
 
     nonisolated func getLeftSideContext(maxCount: Int) -> String? { nil }
     nonisolated func getRightSideContext(maxCount: Int) -> String? { nil }
+    func shouldDeferCandidateUpdates() -> Bool {
+        if self.deferUpdates {
+            self.pendingPublications += 1
+        }
+        return self.deferUpdates
+    }
     func candidatesDidChange() { self.updated?() }
+
+    func waitForPendingPublication() async throws {
+        let deadline = ContinuousClock.now + .seconds(15)
+        while self.pendingPublications == 0, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try #require(self.pendingPublications > 0)
+    }
 }
 
 @Suite(.serialized, .timeLimit(.minutes(1)))
@@ -78,6 +94,86 @@ struct MixedLanguageCandidateTests {
         manager.requestSelectingRow(index)
         #expect(manager.commitMarkedText(inputState: .selecting) == "新しいMac超欲しい")
         #expect(manager.isEmpty)
+    }
+
+    @MainActor
+    @Test(arguments: [false, true])
+    func numberedConversionUsesTheDisplayedCandidatesDuringAndAfterDeferral(releaseBeforeSelection: Bool) async throws {
+        let previous = Config.MixedLanguageCandidates().value
+        defer { Config.MixedLanguageCandidates().value = previous }
+        Config.MixedLanguageCandidates().value = true
+
+        let manager = try self.manager()
+        let delegate = MixedLanguageDelegate()
+        delegate.deferUpdates = true
+        manager.delegate = delegate
+        defer { manager.stopComposition() }
+        let style = InputStyle.mapped(id: .defaultRomanToKana)
+        manager.insertAtCursorPosition("atarashiimacchouhoshii", inputStyle: style)
+        manager.enterCandidateSelection(inputStyle: style)
+        let before = self.candidates(manager)
+        let mixed = "新しいMac超欲しい"
+        #expect(before.count >= 2)
+        #expect(!before.contains { $0.text == mixed })
+
+        try await delegate.waitForPendingPublication()
+        #expect(self.candidates(manager) == before)
+        if releaseBeforeSelection {
+            delegate.deferUpdates = false
+            #expect(manager.flushDeferredCandidateUpdates())
+            #expect(self.candidates(manager).dropFirst().first?.text == mixed)
+        }
+
+        let event = KeyEventCore(modifierFlags: .control, characters: nil, charactersIgnoringModifiers: "2", keyCode: 19)
+        let (action, _) = try #require(InputState.selecting.numberedCandidateAction(
+            for: event, conversionWindowVisible: true, predictionWindowVisible: false
+        ))
+        guard case .selectNumberCandidate(let number) = action else {
+            Issue.record("Ctrl+2で変換候補を選択できません。")
+            return
+        }
+        manager.requestSelectingRow(number - 1)
+        let selected = try #require(manager.selectedCandidate)
+        #expect(selected.text == (releaseBeforeSelection ? mixed : before.dropFirst().first?.text))
+        manager.prefixCandidateCommited(selected, leftSideContext: "")
+        #expect(!manager.flushDeferredCandidateUpdates())
+    }
+
+    @MainActor
+    @Test func numberedPredictionUsesThePublishedListAfterDeferral() async throws {
+        let previous = Config.MixedLanguageCandidates().value
+        let previousPrediction = Config.DebugPredictiveTyping().value
+        defer {
+            Config.MixedLanguageCandidates().value = previous
+            Config.DebugPredictiveTyping().value = previousPrediction
+        }
+        Config.MixedLanguageCandidates().value = true
+        Config.DebugPredictiveTyping().value = true
+
+        let manager = try self.manager()
+        let delegate = MixedLanguageDelegate()
+        delegate.deferUpdates = true
+        manager.delegate = delegate
+        defer { manager.stopComposition() }
+        manager.insertAtCursorPosition("githu", inputStyle: .mapped(id: .defaultRomanToKana))
+        let before = manager.requestPreferredPredictionCandidates()
+        try await delegate.waitForPendingPublication()
+        #expect(manager.requestPreferredPredictionCandidates() == before)
+
+        delegate.deferUpdates = false
+        #expect(manager.flushDeferredCandidateUpdates())
+        let published = manager.requestPreferredPredictionCandidates()
+        let index = try #require(published.prefix(9).firstIndex { $0.displayText == "GitHub" })
+        let event = KeyEventCore(modifierFlags: .control, characters: nil, charactersIgnoringModifiers: String(index + 1), keyCode: 0)
+        let (action, _) = try #require(InputState.composing.numberedCandidateAction(
+            for: event, conversionWindowVisible: false, predictionWindowVisible: true
+        ))
+        guard case .selectNumberCandidate(let number) = action else {
+            Issue.record("Ctrlと数字で予測候補を選択できません。")
+            return
+        }
+        manager.acceptPredictionCandidate(published[number - 1])
+        #expect(manager.convertTarget == "GitHub")
     }
 
     @MainActor

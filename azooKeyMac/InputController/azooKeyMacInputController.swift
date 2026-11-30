@@ -27,7 +27,8 @@ class azooKeyMacInputController: IMKInputController, NSMenuItemValidation { // s
     private var lastPredictionCandidates: [SegmentsManager.PredictionCandidate] = []
     private var lastPredictionUpdateTime: TimeInterval = 0
     private var lastPredictionCursorLocation: CGPoint?
-    private var predictionHideWorkItem: DispatchWorkItem?
+    private var predictionHideTask: Task<Void, Never>?
+    private var candidateUpdateWaitTask: Task<Void, Never>?
 
     private var replaceSuggestionWindow: NSWindow
     private var replaceSuggestionsViewController: ReplaceSuggestionsViewController
@@ -195,6 +196,8 @@ class azooKeyMacInputController: IMKInputController, NSMenuItemValidation { // s
 
     @MainActor
     override func deactivateServer(_ sender: Any!) {
+        self.candidateUpdateWaitTask?.cancel()
+        self.candidateUpdateWaitTask = nil
         self.segmentsManager.deactivate(flushLearningData: false)
         (NSApplication.shared.delegate as? AppDelegate)?.scheduleLearningDataCommit()
         if self.inputState == .replaceSuggestion {
@@ -686,7 +689,7 @@ class azooKeyMacInputController: IMKInputController, NSMenuItemValidation { // s
             return
         }
 
-        self.predictionHideWorkItem?.cancel()
+        self.predictionHideTask?.cancel()
         self.lastPredictionCandidates = predictions
         self.lastPredictionUpdateTime = Date().timeIntervalSince1970
 
@@ -764,18 +767,21 @@ class azooKeyMacInputController: IMKInputController, NSMenuItemValidation { // s
     }
 
     private func schedulePredictionHide(after delay: TimeInterval) {
-        self.predictionHideWorkItem?.cancel()
-        let workItem = DispatchWorkItem { [weak self] in
-            guard let self else {
+        self.predictionHideTask?.cancel()
+        self.predictionHideTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(for: .seconds(delay))
+            } catch {
+                return
+            }
+            guard let self, !Task.isCancelled else {
                 return
             }
             let now = Date().timeIntervalSince1970
-            if now - self.lastPredictionUpdateTime >= 1.0 {
+            if now - self.lastPredictionUpdateTime >= 1.0, !self.shouldDeferCandidateUpdates() {
                 self.hidePredictionWindow()
             }
         }
-        self.predictionHideWorkItem = workItem
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: workItem)
     }
 
     private func hidePredictionWindow() {
@@ -784,8 +790,8 @@ class azooKeyMacInputController: IMKInputController, NSMenuItemValidation { // s
         self.lastPredictionCandidates = []
         self.lastPredictionUpdateTime = 0
         self.lastPredictionCursorLocation = nil
-        self.predictionHideWorkItem?.cancel()
-        self.predictionHideWorkItem = nil
+        self.predictionHideTask?.cancel()
+        self.predictionHideTask = nil
         self.predictionViewController.updateCandidatePresentations([], selectionIndex: nil, cursorLocation: .zero)
     }
 
@@ -904,6 +910,46 @@ extension azooKeyMacInputController: CandidatesViewControllerDelegate {
 }
 
 extension azooKeyMacInputController: SegmentManagerDelegate {
+    @MainActor
+    private var hasVisibleNumberedCandidates: Bool {
+        switch self.inputState {
+        case .composing:
+            self.predictionWindow.isVisible
+        case .selecting:
+            self.candidatesWindow.isVisible && self.candidatesViewController.showsCandidateNumbers
+        default:
+            false
+        }
+    }
+
+    @MainActor
+    func shouldDeferCandidateUpdates() -> Bool {
+        guard self.hasVisibleNumberedCandidates, NSEvent.modifierFlags.contains(.control) else {
+            return false
+        }
+        if self.candidateUpdateWaitTask == nil {
+            // 保留中だけCtrlの状態を確認し、解放時に候補をまとめて反映する。
+            self.candidateUpdateWaitTask = Task { @MainActor [weak self] in
+                do {
+                    while NSEvent.modifierFlags.contains(.control), self?.hasVisibleNumberedCandidates == true {
+                        try await Task.sleep(for: .milliseconds(16))
+                    }
+                } catch {
+                    return
+                }
+                guard let self, !Task.isCancelled else {
+                    return
+                }
+                self.candidateUpdateWaitTask = nil
+                let didPublish = self.segmentsManager.flushDeferredCandidateUpdates()
+                if !didPublish, self.inputState == .composing, self.predictionWindow.isVisible {
+                    self.refreshPredictionWindow(useCachedPosition: true)
+                }
+            }
+        }
+        return true
+    }
+
     @MainActor
     func candidatesDidChange() {
         if self.inputState == .composing {
