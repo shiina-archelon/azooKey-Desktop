@@ -100,6 +100,12 @@ actor TypoCorrectionPredictionGenerator {
             costs[reading] = min(costs[reading] ?? cost, cost)
         }
 
+        func addKeyRefinements(to seed: KeyAlternative) throws {
+            for refinement in try Self.nearbyInputs(for: seed.input, layout: layout, inputStyle: inputStyle, excluding: seed.index) {
+                addReading(refinement.input.convertTarget.toHiragana(), cost: seed.cost + refinement.cost)
+            }
+        }
+
         func addModelRepairs(to seed: ComposingText, cost: Float) throws {
             try Task.checkCancellation()
             let results = self.typoConverter.experimentalRequestTypoCorrection(
@@ -354,7 +360,8 @@ actor TypoCorrectionPredictionGenerator {
                 nextOccurrence[previous] = index
             }
         }
-        for alternative in try Self.nearbyInputs(for: input, layout: layout, inputStyle: inputStyle, excluding: nil) {
+        let nearby = try Self.nearbyInputs(for: input, layout: layout, inputStyle: inputStyle, excluding: nil)
+        for alternative in nearby {
             let reading = alternative.input.convertTarget.toHiragana()
             oneKeyReadings.insert(reading)
             addReading(reading, cost: alternative.cost)
@@ -366,15 +373,26 @@ actor TypoCorrectionPredictionGenerator {
                    let replacementKey = [alternative.input.input[alternative.index].piece].inputString(preferIntention: false).first,
                    layout.isKanaBracketSwap(from: originalKey, to: replacementKey),
                    !reading.contains(where: { Self.detachedVoicingMarks[$0] != nil }) {
-                    for refinement in try Self.nearbyInputs(for: alternative.input, layout: layout, inputStyle: inputStyle, excluding: alternative.index) {
-                        addReading(refinement.input.convertTarget.toHiragana(), cost: alternative.cost + refinement.cost)
-                    }
+                    try addKeyRefinements(to: alternative)
                 }
             }
             if let next = nextOccurrence[alternative.index] {
                 var pieces = alternative.input.input
                 pieces[next].piece = pieces[alternative.index].piece
                 addReading(Self.reading(for: pieces), cost: 2 * alternative.cost)
+            }
+        }
+        if presentation != .mixedPrediction, detachedVoicingRepairs.isEmpty {
+            var seenReadings: Set<String> = []
+            let seeds = nearby.compactMap { alternative -> (key: KeyAlternative, score: Float)? in
+                let reading = alternative.input.convertTarget.toHiragana()
+                guard costs[reading] != nil, seenReadings.insert(reading).inserted,
+                      let score = correctionScore(reading, cost: alternative.cost) else { return nil }
+                return (alternative, score)
+            }
+            // 上位の一打訂正から、別の位置の隣接キーも試す。
+            for seed in seeds.sorted(by: { $0.score > $1.score }).prefix(4) {
+                try addKeyRefinements(to: seed.key)
             }
         }
         for reading in Self.voicingAlternatives(for: originalReading) {
@@ -428,9 +446,7 @@ actor TypoCorrectionPredictionGenerator {
                 }
             }
             for (refinement, _) in refinements.sorted(by: { $0.score > $1.score }).prefix(2) {
-                for alternative in try Self.nearbyInputs(for: refinement.input, layout: layout, inputStyle: inputStyle, excluding: refinement.index) {
-                    addReading(alternative.input.convertTarget.toHiragana(), cost: refinement.cost + alternative.cost)
-                }
+                try addKeyRefinements(to: refinement)
                 try addModelRepairs(to: refinement.input, cost: refinement.cost)
             }
         }
