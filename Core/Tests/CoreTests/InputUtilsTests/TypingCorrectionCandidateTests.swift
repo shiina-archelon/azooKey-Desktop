@@ -10,6 +10,7 @@ private struct SpaceTypingCorrectionCase: Sendable {
     let keys: String
     let reading: String
     let corrections: [String]
+    let expectsPreview: Bool
     let corpus: [(reading: String, count: Int)]
 
     static let adjacentKey = Self(
@@ -17,6 +18,7 @@ private struct SpaceTypingCorrectionCase: Sendable {
         keys: "3hr4",
         reading: "あくすう",
         corrections: ["複数"],
+        expectsPreview: false,
         corpus: [("アクスウ", 8), ("フクスウ", 4), ("アクウ", 12), ("アンスウ", 16), ("アクスイ", 12), ("アクス", 16)]
     )
 
@@ -25,6 +27,7 @@ private struct SpaceTypingCorrectionCase: Sendable {
         keys: "6ygw」",
         reading: "おんきて゜",
         corrections: ["延期で"],
+        expectsPreview: false,
         corpus: [("オンステ", 64), ("オキキデ", 32), ("カンキデ", 24), ("エンキデ", 12), ("オンキデ", 4), ("オンキテ゜", 2)]
     )
 
@@ -33,6 +36,7 @@ private struct SpaceTypingCorrectionCase: Sendable {
         keys: "「Zwew「",
         reading: "゛っていで",
         corrections: ["設定で", "決定で"],
+        expectsPreview: false,
         corpus: [("ッテイイ", 64), ("ッテイテ", 48), ("ッテイド", 40), ("ッテイダ", 32), ("ケッテイデ", 18), ("セッテイデ", 12), ("゛ッテイデ", 2)]
     )
 
@@ -41,8 +45,35 @@ private struct SpaceTypingCorrectionCase: Sendable {
         keys: "b「nv5-",
         reading: "ごみひえほ",
         corrections: ["ごみ候補"],
+        expectsPreview: true,
         corpus: [("ゴミコウホ", 64), ("ゴミコエホ", 24), ("ゴミヒウホ", 8), ("ゴミヒエホ", 4)]
     )
+}
+
+@MainActor
+private final class SpaceCorrectionUpdates: SegmentManagerDelegate {
+    private weak var manager: SegmentsManager?
+    private let expected: [String]
+    private(set) var sawPreview = false
+
+    init(manager: SegmentsManager, expected: [String]) {
+        self.manager = manager
+        self.expected = expected
+    }
+
+    nonisolated func getLeftSideContext(maxCount: Int) -> String? { nil }
+    nonisolated func getRightSideContext(maxCount: Int) -> String? { nil }
+
+    func candidatesDidChange() {
+        guard let manager, case let .selecting(candidates, _) = manager.getCurrentCandidateWindow(inputState: .selecting) else {
+            return
+        }
+        let corrections = manager.makeCandidatePresentations(candidates).prefix(9)
+            .filter { $0.displayContext.annotationText == "訂正" }
+        if !corrections.isEmpty, corrections.allSatisfy({ !expected.contains($0.candidate.text) }) {
+            sawPreview = true
+        }
+    }
 }
 
 @MainActor
@@ -78,6 +109,8 @@ private func spaceShowsTypingCorrectionOnTheFirstPage(fixture: SpaceTypingCorrec
         containerURL: nil,
         context: .init(useZenzai: false)
     )
+    let updates = SpaceCorrectionUpdates(manager: manager, expected: fixture.corrections)
+    manager.delegate = updates
     defer { manager.stopComposition() }
     manager.insertAtCursorPosition(fixture.keys, inputStyle: style)
     #expect(manager.convertTarget == fixture.reading)
@@ -92,6 +125,9 @@ private func spaceShowsTypingCorrectionOnTheFirstPage(fixture: SpaceTypingCorrec
             }
             if indices.count == fixture.corrections.count {
                 #expect(indices.map { rows[$0].candidate.text } == fixture.corrections)
+                if fixture.expectsPreview {
+                    #expect(updates.sawPreview)
+                }
                 manager.requestSelectingRow(try #require(indices.first))
                 #expect(manager.commitMarkedText(inputState: .selecting) == fixture.corrections[0])
                 return
@@ -133,7 +169,7 @@ func predictionCombinesAdjacentKeyCorrectionWithVoicingMarkRepair(keys: String, 
     let corrections = try await TypoCorrectionPredictionGenerator().corrections(
         for: input, inputStyle: style, keyboardLayout: .qwerty,
         previousDisplay: originalReading, leftSideContext: "", modelDirectory: models,
-        options: options, afterBackspace: false, presentation: .prediction, onInitialCandidates: { _ in }
+        options: options, afterBackspace: false, presentation: .prediction, onCandidates: { _ in }
     )
     #expect(corrections.prefix(4).map(\.candidate.text).contains("延期で"))
 }
