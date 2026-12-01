@@ -66,6 +66,8 @@ public final class SegmentsManager {
         Config.ZenzaiPersonalizationLevel().value
     }
     private var rawCandidates: ConversionResult?
+    private static let selectionRankingDepth = 5
+    private var dictionarySelectionCandidates: [Candidate] = []
     private var candidateLeftSideContext: String?
     private var candidateRightSideContext: String?
     private let mixedLanguageGenerator: MixedLanguageCandidateGenerator
@@ -502,7 +504,8 @@ public final class SegmentsManager {
                 ? self.additionalCandidatesForSelectionIndex
                 : nil
         }
-        rawCandidates.insert(contentsOf: self.typoCorrectionsForSelection, at: min(3, rawCandidates.count))
+        let unchangedReadingCount = self.dictionarySelectionCandidates.isEmpty ? 3 : Self.selectionRankingDepth
+        rawCandidates.insert(contentsOf: self.typoCorrectionsForSelection, at: min(unchangedReadingCount, rawCandidates.count))
         return self.isShowingAdditionalCandidates
             ? self.additionalCandidatesForSelectionIndex + rawCandidates
             : rawCandidates
@@ -555,20 +558,28 @@ public final class SegmentsManager {
         guard let rawCandidates else {
             return nil
         }
-        if !self.didExperienceSegmentEdition {
-            if rawCandidates.firstClauseResults.contains(where: { self.composingText.isWholeComposingText(composingCount: $0.composingCount) }) {
-                // firstClauseCandidateがmainResultsと同じサイズの場合は、何もしない方が良い
-                return rawCandidates.mainResults
-            } else {
-                // 変換範囲がエディットされていない場合
-                let seenAsFirstClauseResults = rawCandidates.firstClauseResults.mapSet(transform: \.text)
-                return rawCandidates.firstClauseResults + rawCandidates.mainResults.filter {
-                    !seenAsFirstClauseResults.contains($0.text)
-                }
-            }
+        let zenzaiCandidates: [Candidate]
+        if self.didExperienceSegmentEdition || rawCandidates.firstClauseResults.contains(where: {
+            self.composingText.isWholeComposingText(composingCount: $0.composingCount)
+        }) {
+            zenzaiCandidates = rawCandidates.mainResults
         } else {
-            return rawCandidates.mainResults
+            let seenAsFirstClauseResults = rawCandidates.firstClauseResults.mapSet(transform: \.text)
+            zenzaiCandidates = rawCandidates.firstClauseResults + rawCandidates.mainResults.filter {
+                !seenAsFirstClauseResults.contains($0.text)
+            }
         }
+        guard !self.dictionarySelectionCandidates.isEmpty else {
+            return zenzaiCandidates
+        }
+        let ranked = ReciprocalRankFusion.rank(
+            zenzai: Array(zenzaiCandidates.prefix(Self.selectionRankingDepth)),
+            dictionary: self.dictionarySelectionCandidates,
+            preferZenzaiOnTie: true,
+            displayText: \.text
+        )
+        let rankedTexts = Set(ranked.map(\.text))
+        return ranked + zenzaiCandidates.dropFirst(Self.selectionRankingDepth).filter { !rankedTexts.contains($0.text) }
     }
 
     private var candidateOffsetByAdditionalCandidates: Int {
@@ -639,6 +650,7 @@ public final class SegmentsManager {
         self.cancelMixedLanguageRequest(clearCandidates: true)
         self.cancelTypoCorrectionRequest(clearCandidates: true)
         self.resetAdditionalCandidates()
+        self.dictionarySelectionCandidates = []
         // 不要
         if composingText.isEmpty || (!self.didExperienceSegmentEdition && !self.composingText.isAtEndIndex) {
             self.rawCandidates = nil
@@ -681,19 +693,43 @@ public final class SegmentsManager {
         let rightSideContext = forcedRightSideContext ?? self.getCleanRightSideContext(maxCount: ContextLength.conversion)
         self.candidateLeftSideContext = leftSideContext
         self.candidateRightSideContext = rightSideContext
-        let result = self.withConverter { converter in
-            converter.requestCandidates(
-                self.composingText,
-                options: options(
-                    leftSideContext: leftSideContext,
-                    rightSideContext: rightSideContext,
-                    requestRichCandidates: requestRichCandidates,
-                    requireJapanesePrediction: Config.DebugPredictiveTyping().value ? .manualMix : .disabled,
-                    requireEnglishPrediction: Config.DebugPredictiveTyping().value ? .manualMix : .disabled
-                )
-            )
+        let conversionOptions = self.options(
+            leftSideContext: leftSideContext,
+            rightSideContext: rightSideContext,
+            requestRichCandidates: requestRichCandidates,
+            requireJapanesePrediction: Config.DebugPredictiveTyping().value ? .manualMix : .disabled,
+            requireEnglishPrediction: Config.DebugPredictiveTyping().value ? .manualMix : .disabled
+        )
+        self.rawCandidates = self.withConverter { converter in
+            converter.requestCandidates(self.composingText, options: conversionOptions)
         }
-        self.rawCandidates = result
+        if requestRichCandidates, conversionOptions.zenzaiMode != .off {
+            self.dictionarySelectionCandidates = self.dictionaryCandidatesForSelection(options: conversionOptions)
+        }
+    }
+
+    @MainActor
+    private func dictionaryCandidatesForSelection(options: ConvertRequestOptions) -> [Candidate] {
+        let input = self.composingText.prefixToCursorPosition()
+        let reading = input.convertTarget.toKatakana()
+        var options = options
+        options.zenzaiMode = .off
+        options.requireJapanesePrediction = .disabled
+        options.requireEnglishPrediction = .disabled
+        options.experimentalZenzaiPredictiveInput = false
+        let result = self.withConverter { converter in
+            let session = converter.createSession()
+            defer { converter.removeSession(session) }
+            return try? converter.withSession(session) {
+                converter.requestCandidates(input, options: options)
+            }
+        }
+        guard let result else {
+            return []
+        }
+        return Array(result.mainResults.lazy.filter {
+            $0.data.map(\.ruby).joined().toKatakana() == reading
+        }.prefix(Self.selectionRankingDepth))
     }
 
     @MainActor public func update(requestRichCandidates: Bool) {

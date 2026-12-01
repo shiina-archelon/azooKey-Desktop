@@ -234,7 +234,10 @@ actor TypoCorrectionPredictionGenerator {
                 for: readings.zenzai, options: conversionOptions, cache: &zenzaiCandidates, preview: preview
             )
             let limit = preview ? 1 : presentation == .mixedPrediction ? 4 : presentation == .conversion ? 12 : 7
-            return Array(Self.fuseRankings(zenzai: zenzai, dictionary: dictionary).prefix(limit))
+            let fused = ReciprocalRankFusion.rank(zenzai: zenzai, dictionary: dictionary, preferZenzaiOnTie: false) {
+                $0.candidate.text
+            }
+            return Array(fused.prefix(limit))
         }
 
         let keys = Self.keyStrokes(in: input, inputStyle: inputStyle)
@@ -384,33 +387,6 @@ actor TypoCorrectionPredictionGenerator {
 
     private static func englishRuns(in text: String) -> [Substring] {
         text.split { !self.isEnglishLetter($0) }
-    }
-
-    private static func fuseRankings(zenzai: [TypoCorrection], dictionary: [TypoCorrection]) -> [TypoCorrection] {
-        let rankOffset = 1
-        struct RankedCorrection {
-            let correction: TypoCorrection
-            let score: Double
-            let dictionaryRank: Int
-        }
-        var scores: [String: RankedCorrection] = [:]
-        for (index, correction) in dictionary.enumerated() {
-            let rank = index + 1
-            scores[correction.candidate.text] = .init(
-                correction: correction, score: 1 / Double(rankOffset + rank), dictionaryRank: rank
-            )
-        }
-        for (index, correction) in zenzai.enumerated() {
-            let rank = index + 1
-            let previous = scores[correction.candidate.text]
-            let score = 1 / Double(rankOffset + rank) + (previous?.score ?? 0)
-            scores[correction.candidate.text] = .init(
-                correction: correction, score: score, dictionaryRank: previous?.dictionaryRank ?? .max
-            )
-        }
-        return scores.values.sorted {
-            $0.score == $1.score ? $0.dictionaryRank < $1.dictionaryRank : $0.score > $1.score
-        }.map(\.correction)
     }
 
     private static let detachedVoicingMarks: [Character: String] = ["゛": "\u{3099}", "゜": "\u{309A}"]
