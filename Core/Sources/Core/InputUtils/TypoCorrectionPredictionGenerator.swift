@@ -118,7 +118,8 @@ actor TypoCorrectionPredictionGenerator {
         var dictionaryOptions = conversionOptions
         dictionaryOptions.zenzaiMode = .off
         let usesZenzai = conversionOptions.zenzaiMode != .off
-        var spellingCache: [String: SpellingRankings] = [:]
+        var dictionaryCandidates: [String: [Candidate]] = [:]
+        var zenzaiCandidates: [String: [Candidate]] = [:]
 
         func convertedCandidates(for text: ComposingText, options: ConvertRequestOptions) -> [Candidate] {
             let results = self.surfaceConverter.requestCandidates(text, options: options)
@@ -134,6 +135,7 @@ actor TypoCorrectionPredictionGenerator {
         var scoringOptions = dictionaryOptions
         scoringOptions.N_best = 1
         var dictionaryScores: [String: Float] = [:]
+        var zenzaiReadingScores: [String: Float] = [:]
 
         func dictionaryScore(for reading: String) -> Float {
             if let score = dictionaryScores[reading] {
@@ -146,65 +148,69 @@ actor TypoCorrectionPredictionGenerator {
             return score
         }
 
-        func rankReadings(evaluationLimit: Int) throws -> [String] {
+        func rankReadings(preview: Bool) throws -> (dictionary: [String], zenzai: [String]) {
             var upcoming: [(reading: String, score: Float)] = []
-            for (reading, cost) in costs where dictionaryScores[reading] == nil {
+            for (reading, cost) in costs where usesZenzai || dictionaryScores[reading] == nil {
                 try Task.checkCancellation()
                 if let score = correctionScore(reading, cost: cost) {
-                    upcoming.append((reading, score))
+                    if usesZenzai {
+                        zenzaiReadingScores[reading] = max(zenzaiReadingScores[reading] ?? -.infinity, score)
+                    }
+                    if dictionaryScores[reading] == nil {
+                        upcoming.append((reading, score))
+                    }
                 }
             }
             upcoming.sort {
                 $0.score == $1.score ? $0.reading < $1.reading : $0.score > $1.score
             }
 
-            // 読みのスコアで辞書変換の順番を決め、表示は変換結果のスコアで並べる。
+            // Zenzaiの変換順位は読みごとに返るため、読み間は打鍵訂正のスコア順で評価する。
+            let zenzai = zenzaiReadingScores.sorted {
+                $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value
+            }.prefix(preview ? 1 : 4).map(\.key)
+
             let originalScore = dictionaryScore(for: originalReading)
-            for (reading, _) in upcoming.prefix(evaluationLimit) {
+            for (reading, _) in upcoming.prefix(preview ? 12 : 40) {
                 try Task.checkCancellation()
                 _ = dictionaryScore(for: reading)
             }
-            return dictionaryScores
+            let dictionary = dictionaryScores
                 .filter { $0.value > originalScore }
                 .sorted { $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value }
                 .map(\.key)
+            return (dictionary, zenzai)
         }
 
-        func spellingRankings(for reading: String) -> SpellingRankings {
-            if let cached = spellingCache[reading] {
-                return cached
-            }
-            var corrected = ComposingText()
-            corrected.insertAtCursorPosition(reading, inputStyle: .direct)
-            let candidates = convertedCandidates(for: corrected, options: conversionOptions)
-            let dictionary = usesZenzai ? convertedCandidates(for: corrected, options: dictionaryOptions) : []
-            let spellings = usesZenzai ? Self.fuseSpellingRankings(zenzai: candidates, dictionary: dictionary) : candidates
-            let rankings = SpellingRankings(converted: candidates, dictionary: dictionary, fused: spellings)
-            spellingCache[reading] = rankings
-            return rankings
-        }
-
-        func makeCorrections(preview: Bool) throws -> [TypoCorrection] {
-            let ranked = try rankReadings(evaluationLimit: preview ? 12 : 40)
+        func rankedCorrections(
+            for readings: [String],
+            options: ConvertRequestOptions,
+            cache: inout [String: [Candidate]],
+            preview: Bool
+        ) throws -> [TypoCorrection] {
             let readingLimit = preview ? 1 : 4
             let spellingLimit = presentation == .conversion ? 2 : 3
             var seenSurfaces: Set<String> = [previousDisplay]
             var corrections: [TypoCorrection] = []
             var spellingAlternatives = [[TypoCorrection]](repeating: [], count: spellingLimit)
 
-            for reading in ranked {
+            for reading in readings {
                 try Task.checkCancellation()
-                let rankings = spellingRankings(for: reading)
-                guard let candidate = rankings.fused.first, seenSurfaces.insert(candidate.text).inserted else { continue }
+                let candidates: [Candidate]
+                if let cached = cache[reading] {
+                    candidates = cached
+                } else {
+                    var corrected = ComposingText()
+                    corrected.insertAtCursorPosition(reading, inputStyle: .direct)
+                    candidates = convertedCandidates(for: corrected, options: options)
+                    cache[reading] = candidates
+                }
+                guard let candidate = candidates.first, seenSurfaces.insert(candidate.text).inserted else { continue }
                 corrections.append(.init(reading: reading, candidate: candidate))
 
                 if !preview, presentation == .conversion || (presentation == .prediction && corrections.count == 1 && usesZenzai) {
-                    let sourceLeaders = Set([rankings.converted.first?.text, rankings.dictionary.first?.text].compactMap { $0 })
-                    let alternatives = rankings.fused.dropFirst()
-                    let leaders = alternatives.filter { sourceLeaders.contains($0.text) }
-                    let remaining = alternatives.filter { !sourceLeaders.contains($0.text) }
-                    let selected = Set((leaders + remaining).prefix(spellingLimit).map(\.text))
-                    for (index, candidate) in alternatives.filter({ selected.contains($0.text) }).enumerated() {
+                    let alternatives = candidates.lazy.filter { !seenSurfaces.contains($0.text) }.prefix(spellingLimit)
+                    for (index, candidate) in alternatives.enumerated() {
                         spellingAlternatives[index].append(.init(reading: reading, candidate: candidate))
                     }
                 }
@@ -214,6 +220,21 @@ actor TypoCorrectionPredictionGenerator {
             }
             corrections.append(contentsOf: spellingAlternatives.joined().filter { seenSurfaces.insert($0.candidate.text).inserted })
             return corrections
+        }
+
+        func makeCorrections(preview: Bool) throws -> [TypoCorrection] {
+            let readings = try rankReadings(preview: preview)
+            let dictionary = try rankedCorrections(
+                for: readings.dictionary, options: dictionaryOptions, cache: &dictionaryCandidates, preview: preview
+            )
+            guard usesZenzai else {
+                return dictionary
+            }
+            let zenzai = try rankedCorrections(
+                for: readings.zenzai, options: conversionOptions, cache: &zenzaiCandidates, preview: preview
+            )
+            let limit = preview ? 1 : presentation == .mixedPrediction ? 4 : presentation == .conversion ? 12 : 7
+            return Array(Self.fuseRankings(zenzai: zenzai, dictionary: dictionary).prefix(limit))
         }
 
         let keys = Self.keyStrokes(in: input, inputStyle: inputStyle)
@@ -365,34 +386,31 @@ actor TypoCorrectionPredictionGenerator {
         text.split { !self.isEnglishLetter($0) }
     }
 
-    private struct SpellingRankings {
-        let converted: [Candidate]
-        let dictionary: [Candidate]
-        let fused: [Candidate]
-    }
-
-    private static func fuseSpellingRankings(zenzai: [Candidate], dictionary: [Candidate]) -> [Candidate] {
-        let rankingDepth = 5
+    private static func fuseRankings(zenzai: [TypoCorrection], dictionary: [TypoCorrection]) -> [TypoCorrection] {
         let rankOffset = 1
-        struct RankedSpelling {
-            let candidate: Candidate
+        struct RankedCorrection {
+            let correction: TypoCorrection
             let score: Double
             let dictionaryRank: Int
         }
-        var scores: [String: RankedSpelling] = [:]
-        for (index, candidate) in dictionary.prefix(rankingDepth).enumerated() {
+        var scores: [String: RankedCorrection] = [:]
+        for (index, correction) in dictionary.enumerated() {
             let rank = index + 1
-            scores[candidate.text] = .init(candidate: candidate, score: 1 / Double(rankOffset + rank), dictionaryRank: rank)
+            scores[correction.candidate.text] = .init(
+                correction: correction, score: 1 / Double(rankOffset + rank), dictionaryRank: rank
+            )
         }
-        for (index, candidate) in zenzai.prefix(rankingDepth).enumerated() {
+        for (index, correction) in zenzai.enumerated() {
             let rank = index + 1
-            let previous = scores[candidate.text]
+            let previous = scores[correction.candidate.text]
             let score = 1 / Double(rankOffset + rank) + (previous?.score ?? 0)
-            scores[candidate.text] = .init(candidate: candidate, score: score, dictionaryRank: previous?.dictionaryRank ?? .max)
+            scores[correction.candidate.text] = .init(
+                correction: correction, score: score, dictionaryRank: previous?.dictionaryRank ?? .max
+            )
         }
         return scores.values.sorted {
             $0.score == $1.score ? $0.dictionaryRank < $1.dictionaryRank : $0.score > $1.score
-        }.map(\.candidate)
+        }.map(\.correction)
     }
 
     private static let detachedVoicingMarks: [Character: String] = ["゛": "\u{3099}", "゜": "\u{309A}"]

@@ -226,4 +226,55 @@ func predictionKeepsTheBestConvertedCorrectionWhenTheSearchWidens() async throws
     #expect(published.allSatisfy { $0.first == intended })
     #expect(final.first?.candidate.text == intended)
 }
+
+@MainActor
+@Test(.enabled(if: ProcessInfo.processInfo.environment["AZOOKEY_TEST_ZENZAI_RESOURCES"] != nil), .timeLimit(.minutes(1)))
+func zenzaiCanSuggestACorrectionBelowTheDictionaryCutoff() async throws {
+    let resources = URL(fileURLWithPath: try #require(ProcessInfo.processInfo.environment["AZOOKEY_TEST_ZENZAI_RESOURCES"]))
+    try #require(FileManager.default.isReadableFile(atPath: resources.appendingPathComponent("ggml-model-Q5_K_M.gguf").path))
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    let models = DebugTypoCorrectionWeights.modelDirectoryURL(azooKeyApplicationSupportDirectoryURL: directory)
+    try FileManager.default.createDirectory(at: models, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+
+    let corpus = Array(repeating: "\u{EE00}クラムシェル", count: 32) + ["\u{EE00}コラムシェル"]
+    trainNGram(lines: corpus, n: 5, baseFilePattern: "lm", outputDir: models.path, resumeFilePattern: nil)
+    let tableURL = directory.appendingPathComponent("input.tsv")
+    try "b\tこ\nh\tく\no\tら\n¥\tむ\nd\tし\n%\tぇ\n.\tる\n".write(to: tableURL, atomically: true, encoding: .utf8)
+    let tableName = "typing-correction-zenzai-\(UUID())"
+    InputStyleManager.registerInputStyle(table: try InputStyleManager.loadTable(from: tableURL), for: tableName)
+    let style = InputStyle.mapped(id: .tableName(tableName))
+    let defaults = Config.userDefaults
+    let domain = UserDefaults.argumentDomain
+    let saved = defaults.volatileDomain(forName: domain)
+    defer { defaults.setVolatileDomain(saved, forName: domain) }
+    var settings = saved
+    settings[Config.DebugTypoCorrection.key] = true
+    settings[Config.DebugPredictiveTyping.key] = true
+    settings[Config.LiveConversion.key] = true
+    settings[Config.MixedLanguageCandidates.key] = false
+    settings[Config.KeyboardLayout.key] = try JSONEncoder().encode(Config.KeyboardLayout.Value.qwerty)
+    defaults.setVolatileDomain(settings, forName: domain)
+
+    let manager = SegmentsManager(
+        kanaKanjiConverter: .withDefaultDictionary(),
+        applicationDirectoryURL: directory.appendingPathComponent("memory", isDirectory: true),
+        containerURL: nil,
+        context: .init(useZenzai: true, resourcesDirectoryURL: resources)
+    )
+    defer { manager.stopComposition() }
+    manager.insertAtCursorPosition("bo¥d%.", inputStyle: style)
+    #expect(manager.convertTarget == "こらむしぇる")
+
+    let deadline = ContinuousClock.now + .seconds(10)
+    while ContinuousClock.now < deadline {
+        if manager.requestPreferredPredictionCandidates().prefix(9).contains(where: {
+            $0.isTypoCorrection && $0.displayText == "クラムシェル"
+        }) {
+            return
+        }
+        try await Task.sleep(for: .milliseconds(25))
+    }
+    Issue.record("Zenzai が変換できる表記が予測候補の最初の9件にありません。")
+}
 #endif
