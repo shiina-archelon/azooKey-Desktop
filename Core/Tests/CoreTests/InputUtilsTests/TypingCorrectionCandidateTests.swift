@@ -48,6 +48,15 @@ private struct SpaceTypingCorrectionCase: Sendable {
         expectsPreview: true,
         corpus: [("ゴミコウホ", 64), ("ゴミコエホ", 24), ("ゴミヒウホ", 8), ("ゴミヒエホ", 4)]
     )
+
+    static let extraKeyAndAdjacentKey = Self(
+        table: "f\tは\nd\tし\nr\tす\nx\tさ\nc\tそ\n4\tう\nt\tか\n「\t゛\n」\t゜\nす「\tず\n",
+        keys: "fdr「x4t",
+        reading: "はしずさうか",
+        corrections: ["外そうか"],
+        expectsPreview: true,
+        corpus: [("ハズソウカ", 64), ("ハズサウカ", 24), ("ハシズソウカ", 8), ("ハシズサウカ", 4)]
+    )
 }
 
 @MainActor
@@ -78,7 +87,7 @@ private final class SpaceCorrectionUpdates: SegmentManagerDelegate {
 
 @MainActor
 @Test(.serialized, .timeLimit(.minutes(1)), arguments: [
-    SpaceTypingCorrectionCase.adjacentKey, .detachedVoicingMark, .leadingVoicingMark, .twoAdjacentKeys
+    SpaceTypingCorrectionCase.adjacentKey, .detachedVoicingMark, .leadingVoicingMark, .twoAdjacentKeys, .extraKeyAndAdjacentKey
 ])
 private func spaceShowsTypingCorrectionOnTheFirstPage(fixture: SpaceTypingCorrectionCase) async throws {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)

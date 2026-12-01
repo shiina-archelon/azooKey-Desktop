@@ -68,7 +68,7 @@ actor TypoCorrectionPredictionGenerator {
         }
 
         func addKeyRefinements(to seed: KeyAlternative) throws {
-            for (reading, cost) in try Self.keyRefinementCosts(from: [seed], layout: layout, inputStyle: inputStyle) {
+            for (reading, cost) in try Self.keyRefinementCosts(from: [seed.refinementSeed], layout: layout, inputStyle: inputStyle) {
                 addReading(reading, cost: cost)
             }
         }
@@ -218,8 +218,10 @@ actor TypoCorrectionPredictionGenerator {
 
         let keys = Self.keyStrokes(in: input, inputStyle: inputStyle)
         let physicalKeys = Dictionary(uniqueKeysWithValues: keys.map { ($0.index, layout.physicalKey(for: $0.raw)) })
-        for (index, key) in physicalKeys {
+        var deletionSeeds: [KeyRefinementSeed] = []
+        for (index, raw) in keys {
             try Task.checkCancellation()
+            let key = layout.physicalKey(for: raw)
             let previous = physicalKeys[index - 1]
             let next = physicalKeys[index + 1]
             let repeatedKey = key == previous || key == next
@@ -227,7 +229,10 @@ actor TypoCorrectionPredictionGenerator {
             guard repeatedKey || adjacentKey else { continue }
             var remaining = input.input
             remaining.remove(at: index)
-            addReading(Self.reading(for: remaining), cost: 0.5)
+            var corrected = ComposingText()
+            corrected.insertAtCursorPosition(remaining)
+            addReading(corrected.convertTarget.toHiragana(), cost: 0.5)
+            deletionSeeds.append(.init(input: corrected, cost: 0.5, excludedIndex: nil))
         }
         for repair in detachedVoicingRepairs {
             addReading(repair.reading, cost: repair.cost)
@@ -268,12 +273,13 @@ actor TypoCorrectionPredictionGenerator {
         var previewCandidates: [TypoCorrection] = []
         if presentation != .mixedPrediction, detachedVoicingRepairs.isEmpty {
             var seenReadings: Set<String> = []
-            let seeds = nearby.compactMap { alternative -> (alternative: KeyAlternative, score: Float)? in
-                let reading = alternative.input.convertTarget.toHiragana()
+            let oneKeyCorrections = deletionSeeds + nearby.map(\.refinementSeed)
+            let seeds = oneKeyCorrections.compactMap { seed -> (seed: KeyRefinementSeed, score: Float)? in
+                let reading = seed.input.convertTarget.toHiragana()
                 guard costs[reading] != nil, seenReadings.insert(reading).inserted,
-                      let score = correctionScore(reading, cost: alternative.cost) else { return nil }
-                return (alternative, score)
-            }.sorted(by: { $0.score > $1.score }).prefix(4).map(\.alternative)
+                      let score = correctionScore(reading, cost: seed.cost) else { return nil }
+                return (seed, score)
+            }.sorted(by: { $0.score > $1.score }).prefix(4).map(\.seed)
             let refinements = try Self.keyRefinementCosts(from: seeds, layout: layout, inputStyle: inputStyle)
             let unscored = refinements.keys.filter { costs[$0] == nil && isCorrectionReading($0) }.sorted()
             if !unscored.isEmpty {
@@ -521,14 +527,24 @@ actor TypoCorrectionPredictionGenerator {
         let input: ComposingText
         let cost: Float
         let index: Int
+
+        var refinementSeed: KeyRefinementSeed {
+            .init(input: self.input, cost: self.cost, excludedIndex: self.index)
+        }
+    }
+
+    private struct KeyRefinementSeed {
+        let input: ComposingText
+        let cost: Float
+        let excludedIndex: Int?
     }
 
     private static func keyRefinementCosts(
-        from seeds: some Sequence<KeyAlternative>, layout: TypoKeyboardLayout.Layout, inputStyle: InputStyle
+        from seeds: some Sequence<KeyRefinementSeed>, layout: TypoKeyboardLayout.Layout, inputStyle: InputStyle
     ) throws -> [String: Float] {
         var costs: [String: Float] = [:]
         for seed in seeds {
-            let refinements = try Self.nearbyInputs(for: seed.input, layout: layout, inputStyle: inputStyle, excluding: seed.index)
+            let refinements = try Self.nearbyInputs(for: seed.input, layout: layout, inputStyle: inputStyle, excluding: seed.excludedIndex)
             for refinement in refinements {
                 let reading = refinement.input.convertTarget.toHiragana()
                 let cost = seed.cost + refinement.cost
